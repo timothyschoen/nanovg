@@ -184,6 +184,7 @@ enum class Op : uint8_t {
     DrawRoundedRect,
     DrawObjectWithFlag,
     FillRoundedRect,
+    StrokeRoundedRect,
     SmoothGlow,
     // SDF glyph cache (generated on the consumer, mirroring SavePath / FillCachedPath)
     SaveSDFGlyph,
@@ -874,6 +875,10 @@ inline void nvgDrawObjectWithFlag(NVGcontext* c, float x, float y, float w, floa
 inline void nvgFillRoundedRect(NVGcontext* c, float x, float y, float w, float h, float radius)
 {
     auto& b = detail::rec(c); b.putOp(Op::FillRoundedRect); b.put(x); b.put(y); b.put(w); b.put(h); b.put(radius);
+}
+inline void nvgStrokeRoundedRect(NVGcontext* c, float x, float y, float w, float h, float radius)
+{
+    auto& b = detail::rec(c); b.putOp(Op::StrokeRoundedRect); b.put(x); b.put(y); b.put(w); b.put(h); b.put(radius);
 }
 inline void nvgSmoothGlow(NVGcontext* c, float x, float y, float w, float h, NVGcolor icol, NVGcolor ocol, float radius, float feather)
 {

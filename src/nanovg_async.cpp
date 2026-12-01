@@ -670,6 +670,10 @@ void Context::replayBuffer(CommandBuffer const& buf)
             float x = buf.get<float>(pos), y = buf.get<float>(pos), w = buf.get<float>(pos), h = buf.get<float>(pos), r = buf.get<float>(pos);
             ::nvgFillRoundedRect(R, x, y, w, h, r);
         } break;
+        case Op::StrokeRoundedRect: {
+            float x = buf.get<float>(pos), y = buf.get<float>(pos), w = buf.get<float>(pos), h = buf.get<float>(pos), r = buf.get<float>(pos);
+            ::nvgStrokeRoundedRect(R, x, y, w, h, r);
+        } break;
         case Op::SmoothGlow: {
             float x = buf.get<float>(pos), y = buf.get<float>(pos), w = buf.get<float>(pos), h = buf.get<float>(pos);
             NVGcolor ic = buf.get<NVGcolor>(pos), oc = buf.get<NVGcolor>(pos); float r = buf.get<float>(pos), fe = buf.get<float>(pos);

@@ -2946,13 +2946,12 @@ static void nvg__renderTrianglesSimple(NVGcontext* ctx, const NVGvertex* verts, 
     nvg__renderTriangles(ctx->backend, &fillPaint, state->compositeOperation, &scissor, verts, nverts, ctx->fringeWidth, 0);
 }
 
-void nvgFillRect(NVGcontext* ctx, float x, float y, float w, float h)
+static void nvg__renderRect(NVGcontext* ctx, float x, float y, float w, float h, const NVGpaint& paint)
 {
 #if DEBUG
     assert(w >= 0 && h >= 0);
 #endif
-    NVGstate* state = nvg__getState(ctx);
-    const float* xf = state->xform;
+    const float* xf = nvg__getState(ctx)->xform;
 
     // Transform one corner, then offset by the transformed edge vectors (handles rotation/skew)
     float x0, y0;
@@ -2975,80 +2974,92 @@ void nvgFillRect(NVGcontext* ctx, float x, float y, float w, float h)
         {x3, y3, t[0], t[3]},
         {x2, y2, t[2], t[3]}
     };
-    
-    nvg__renderTrianglesSimple(ctx, verts, NVG_COUNTOF(verts), state->fill);
+
+    nvg__renderTrianglesSimple(ctx, verts, NVG_COUNTOF(verts), paint);
+}
+
+void nvgFillRect(NVGcontext* ctx, float x, float y, float w, float h)
+{
+    nvg__renderRect(ctx, x, y, w, h, nvg__getState(ctx)->fill);
 }
 
 
-void nvgStrokeRect(NVGcontext* ctx, float x1, float y1, float w, float h)
+void nvgStrokeRect(NVGcontext* ctx, float x, float y, float w, float h)
 {
-    NVGstate* state = nvg__getState(ctx);
-    
-    float x2 = x1 + w, y2 = y1 + h;
-    
 #if DEBUG
     assert(w >= 0 && h >= 0);
 #endif
-    
+    NVGstate* state = nvg__getState(ctx);
+    const float* xf = state->xform;
+
     nvgBeginPath(ctx);
-    nvgTransformPoint(&x1, &y1, state->xform, x1, y1);
-    nvgTransformPoint(&x2, &y2, state->xform, x2, y2);
-    
-    // TODO: this still has some aliasing problems!
-    float l = (state->strokeWidth + ctx->fringeWidth) * nvg__getAverageScale(state->xform);
-    
-    const int16_t t[] = { 1 << 13, 1 << 14, 1 << 13, 1 << 14 };
-    const float sx = l / w, sy = l / h;
-    
-    const float iV[] = { x1+l, y1+l, x2-l, y2-l };
-    const int16_t iT[] = { static_cast<int16_t>(t[0]+sx * (1 << 14)), static_cast<int16_t>(t[1]+sy * (1 << 14)), static_cast<int16_t>(t[2]-sx * (1 << 14)), static_cast<int16_t>(t[3]-sy * (1 << 14)) };
-    
-    NVGvertex verts[] =
-    {
-        //top
-        {x1, y1, t[0], t[1]}, {iV[2], iV[1], iT[2], iT[1]}, {x2, y1, t[2], t[1]},
-        {x1, y1, t[0], t[1]}, {iV[0], iV[1], iT[0], iT[1]}, {iV[2], iV[1], iT[2], iT[1]},
-        //right
-        {iV[2], iV[1], iT[2], iT[1]}, {x2, y2, t[2], t[3]}, {x2, y1, t[2], t[1]},
-        {iV[2], iV[1], iT[2], iT[1]}, {iV[2], iV[3], iT[2], iT[3]},    {x2, y2, t[2], t[3]},
-        //bottom
-        {iV[0], iV[3], iT[0], iT[3]}, {x2, y2, t[2], t[3]}, {iV[2], iV[3], iT[2], iT[3]},
-        {iV[0], iV[3], iT[0], iT[3]}, {x1, y2, t[0], t[3]}, {x2, y2, t[2], t[3]},
-        //left
-        {x1, y1, t[0], t[1]}, {iV[0], iV[3], iT[0], iT[3]},    {iV[0], iV[1], iT[0], iT[1]},
-        {x1, y1, t[0], t[1]}, {x1, y2, t[0], t[3]}, {iV[0], iV[3], iT[0], iT[3]}
+
+    // Band width in local units, so it scales with the transform like the rect itself.
+    // Clamped so the inner edges can't cross and overlap.
+    const float l = std::min(state->strokeWidth + ctx->fringeWidth, std::min(w, h) * 0.5f);
+
+    // Transform one corner, then offset by the transformed edge vectors (handles rotation/skew)
+    float x0, y0;
+    nvgTransformPoint(&x0, &y0, xf, x, y);
+
+    // The shader reads the texcoords as a stroke mask, not as UVs: (0.5, 1.0) is full coverage,
+    // anything else fades out. So every vertex gets the same values, like in nvgFillRect.
+    auto vertex = [&](float lx, float ly) -> NVGvertex {
+        return { x0 + xf[0] * lx + xf[2] * ly, y0 + xf[1] * lx + xf[3] * ly, 8192, 16384 };
     };
-    
+
+    // Clockwise from top-left
+    const NVGvertex outer[] = { vertex(0, 0), vertex(w, 0), vertex(w, h), vertex(0, h) };
+    const NVGvertex inner[] = { vertex(l, l), vertex(w - l, l), vertex(w - l, h - l), vertex(l, h - l) };
+
+    // One quad per side, between corner i and the next one
+    NVGvertex verts[24];
+    for (int i = 0; i < 4; i++)
+    {
+        const int n = (i + 1) & 3;
+        NVGvertex* v = verts + i * 6;
+        v[0] = outer[i]; v[1] = inner[n]; v[2] = outer[n];
+        v[3] = outer[i]; v[4] = inner[i]; v[5] = inner[n];
+    }
+
     nvg__renderTrianglesSimple(ctx, verts, NVG_COUNTOF(verts), state->stroke);
+}
+
+// The shader draws a 1 unit border in ocol, so scaling its paint space by `border` scales the border
+static void nvg__renderRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, NVGcolor icol, NVGcolor ocol, float radius, float border)
+{
+    NVGpaint p;
+    memset(&p, 0, sizeof(p));
+    nvgTransformScale(p.xform, border, border);
+    p.xform[4] = x + w * 0.5f;
+    p.xform[5] = y + h * 0.5f;
+    nvgTransformMultiply(p.xform, nvg__getState(ctx)->xform);
+
+    p.type = PAINT_TYPE_FAST_ROUNDEDRECT;
+    p.extent[0] = w * 0.5f / border;
+    p.extent[1] = h * 0.5f / border;
+    p.radius = std::min(radius, std::min(w, h) * 0.5f) / border;
+    p.innerColor = icol;
+    p.outerColor = ocol;
+
+    nvg__renderRect(ctx, x - 1.5f, y - 1.5f, w + 3.0f, h + 3.0f, p);
 }
 
 void nvgDrawRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, NVGcolor icol, NVGcolor ocol, float radius)
 {
-    float shortestSide = std::min(w, h);
-    
-    x -= 1.5f;
-    y -= 1.5f;
-    w += 3.0f;
-    h += 3.0f;
-    
-    NVGpaint p;
-    memset(&p, 0, sizeof(p));
-    nvgTransformIdentity(p.xform);
-    p.xform[4] = x+w*0.5f;
-    p.xform[5] = y+h*0.5f;
-    
-    p.type = PAINT_TYPE_FAST_ROUNDEDRECT;
-    p.extent[0] = (w * 0.5f) - 1.5f;
-    p.extent[1] = (h * 0.5f) - 1.5f;
-    
-    // If the radius is less than half of the shortest side, it will no longer be rounded
-    // So force rounding here. Sorry not sorry.
-    p.radius = std::min(radius, shortestSide * 0.5f);
-    p.innerColor = icol;
-    p.outerColor = ocol;
-    
-    nvgFillPaint(ctx, p);
-    nvgFillRect(ctx, x, y, w, h);
+    nvg__renderRoundedRect(ctx, x, y, w, h, icol, ocol, radius, 1.0f);
+}
+
+void nvgStrokeRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, float radius)
+{
+    NVGstate* state = nvg__getState(ctx);
+    const float t = state->strokeWidth;
+    if (t <= 0.0f) return;
+
+    // Centred on the outline like a path stroke. The shader grows shapes by 0.04 units, which the scaling multiplies by t
+    const float grow = t * (0.5f - 0.04f);
+    radius = std::min(radius, std::min(w, h) * 0.5f);
+    nvg__renderRoundedRect(ctx, x - grow, y - grow, w + grow * 2.0f, h + grow * 2.0f, nvgRGBA(0, 0, 0, 0), state->stroke.innerColor, radius > 0.0f ? radius + grow : 0.0f, t);
 }
 
 void nvgDrawObjectWithFlag(NVGcontext* ctx, float x, float y, float w, float h, NVGcolor icol, NVGcolor ocol, NVGcolor flagCol, float radius, ObjectFlagType flagType, bool flagOutline)
@@ -3084,7 +3095,16 @@ void nvgDrawObjectWithFlag(NVGcontext* ctx, float x, float y, float w, float h, 
 
 void nvgFillRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, float radius)
 {
-    nvgDrawRoundedRect(ctx, x, y, w, h, nvg__getState(ctx)->fill.innerColor, nvg__getState(ctx)->fill.innerColor, radius);
+    const NVGpaint& fill = nvg__getState(ctx)->fill;
+    if (fill.type != PAINT_TYPE_FILLCOLOR)
+    {
+        // The rounded rect shader only does solid colours
+        nvgBeginPath(ctx);
+        nvgRoundedRect(ctx, x, y, w, h, radius);
+        nvgFill(ctx);
+        return;
+    }
+    nvgDrawRoundedRect(ctx, x, y, w, h, fill.innerColor, fill.innerColor, radius);
 }
 
 // Add fonts

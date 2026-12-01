@@ -538,8 +538,11 @@ enum ObjectFlagType {
 // Fills and stroke a plugdata object, with ability to draw it's own flag either filled (plugdata style) or outlined (vanilla style)
 void nvgDrawObjectWithFlag(NVGcontext* ctx, float x, float y, float w, float h, NVGcolor icol, NVGcolor ocol, NVGcolor flagCol, float radius, enum ObjectFlagType flagType, bool flagOutline);
 
-// Fills a rounded rectangle using rounded rectangle shader, also bypassing paths system. Uses current fill colour
+// Fills a rounded rectangle using rounded rectangle shader, also bypassing paths system. Uses current fill colour, other fill paints take the path route
 void nvgFillRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, float radius);
+
+// Strokes a rounded rectangle using rounded rectangle shader, also bypassing paths system. Uses current stroke colour and width
+void nvgStrokeRoundedRect(NVGcontext* ctx, float x, float y, float w, float h, float radius);
 
 // Fills a rounded rectangle using rounded rectangle shader, also bypassing paths system. Uses current fill colour
 void nvgSmoothGlow(NVGcontext* ctx, float x, float y, float w, float h, NVGcolor icol, NVGcolor ocol, float radius, float feather);
