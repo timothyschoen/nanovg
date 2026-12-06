@@ -3558,7 +3558,7 @@ void nvgFillSDFGlyphRun(NVGcontext* ctx, uint64_t const* hashes, float const* xf
     memcpy(m, state->xform, sizeof(m));
     nvgTransformPremultiply(m, &xforms[0]);
 
-    if (nvg__sdfRunNeedsOutlines(ctx, hashes, count, nvg__getAverageScale(m))) {
+    if (nvg__sdfRunNeedsOutlines(ctx, hashes, count, nvg__getAverageScale(m) * ctx->devicePxRatio)) {
         for (int i = 0; i < count; i++) {
             auto const it = ctx->sdfGlyphs->find(hashes[i]);
             if (it == ctx->sdfGlyphs->end())
@@ -3741,7 +3741,7 @@ int nvgFillSDFGlyph(NVGcontext* ctx, uint64_t hash, NVGcolor color)
     float m[6];
     memcpy(m, nvg__getState(ctx)->xform, sizeof(m));
 
-    if (nvg__sdfGlyphNeedsOutline(g, nvg__getAverageScale(m)))
+    if (nvg__sdfGlyphNeedsOutline(g, nvg__getAverageScale(m) * ctx->devicePxRatio))
         nvg__fillGlyphOutline(ctx, g, m, color);
     else if (g.image > 0)
         nvg__drawSDFGlyphUV(ctx, g.image, g.ex0, g.ey0, g.ew, g.eh, g.u0, g.v0, g.u1, g.v1, color);
