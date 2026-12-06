@@ -2233,9 +2233,14 @@ error:
                                                           height:size->y
                                                           mipmapped:NO];
         stencilTextureDescriptor.usage = MTLTextureUsageRenderTarget;
-#if TARGET_OS_OSX || TARGET_OS_SIMULATOR || TARGET_OS_MACCATALYST
         stencilTextureDescriptor.storageMode = MTLStorageModePrivate;
-#endif  // TARGET_OS_OSX || TARGET_OS_SIMULATOR || TARGET_OS_MACCATALYST
+#if !TARGET_OS_SIMULATOR
+        // The stencil is cleared at the start of every render pass and never stored, so Apple GPUs can keep it in tile memory only
+        if (@available(macOS 10.15, iOS 13, *)) {
+            if ([_metalLayer.device supportsFamily:MTLGPUFamilyApple1])
+                stencilTextureDescriptor.storageMode = MTLStorageModeMemoryless;
+        }
+#endif
         _buffers.stencilTexture = [_metalLayer.device
                                    newTextureWithDescriptor:stencilTextureDescriptor];
     }
