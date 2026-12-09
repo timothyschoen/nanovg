@@ -1020,7 +1020,8 @@ inline int nvgCreateImageAlpha(NVGcontext* c, int w, int h, int imageFlags, cons
     Context::ResourceOp op;
     op.kind = Context::ResourceOp::Kind::CreateAlpha;
     op.image = image; op.width = w; op.height = h; op.flags = imageFlags;
-    if (data) op.data.assign(data, data + static_cast<size_t>(w) * h);
+    // The backends read alpha rows padded to 4 bytes
+    if (data) op.data.assign(data, data + static_cast<size_t>((w + 3) & ~3) * h);
     x->enqueueResource(std::move(op));
     return image;
 }
