@@ -1051,6 +1051,14 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
                        vertexStart:call->triangleOffset
                        vertexCount:call->triangleCount];
+
+    // The fill pass discards fragments outside the scissor, so clear the stencil it left there
+    [_renderEncoder setDepthStencilState:_strokeClearStencilState];
+    [_renderEncoder setRenderPipelineState:_stencilOnlyPipelineState];
+    [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                       vertexStart:call->triangleOffset
+                       vertexCount:call->triangleCount];
+    [_renderEncoder setRenderPipelineState:_pipelineState];
     [_renderEncoder setDepthStencilState:_defaultStencilState];
 }
 
