@@ -653,6 +653,7 @@ int nvg__renderCreate(void* uptr)
     fillFragShader << R"(
         #ifdef GL_ES
         precision highp float;
+        precision highp int;
         #endif
 
         // Has easier alignment than mat3x2 or float[6]
