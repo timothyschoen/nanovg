@@ -2227,18 +2227,17 @@ error:
     [_renderEncoder setRenderPipelineState:_pipelineState];
 }
 
-// Re-creates stencil texture whenever the specified size is bigger.
+// Re-creates the stencil texture whenever the specified size is bigger, growing it to cover both the old and new size.
 - (void)updateStencilTextureToSize:(vector_uint2*)size {
-    if (_buffers.stencilTexture != nil &&
-        (_buffers.stencilTexture.width < size->x ||
-         _buffers.stencilTexture.height < size->y)) {
+    id<MTLTexture> const old = _buffers.stencilTexture;
+    if (old != nil && (old.width < size->x || old.height < size->y)) {
         _buffers.stencilTexture = nil;
     }
     if (_buffers.stencilTexture == nil) {
         MTLTextureDescriptor* stencilTextureDescriptor = [MTLTextureDescriptor
                                                           texture2DDescriptorWithPixelFormat:kStencilFormat
-                                                          width:size->x
-                                                          height:size->y
+                                                          width:MAX(size->x, (uint)old.width)
+                                                          height:MAX(size->y, (uint)old.height)
                                                           mipmapped:NO];
         stencilTextureDescriptor.usage = MTLTextureUsageRenderTarget;
         stencilTextureDescriptor.storageMode = MTLStorageModePrivate;
