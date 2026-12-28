@@ -1662,8 +1662,10 @@ void nvg__renderTriangles(void* uptr, NVGpaint* paint, NVGcompositeOperationStat
     if (!glnvg__alloc(gl, nverts, nverts)) return;
 
     const uint32_t first = glnvg__addVerts(gl, verts, nverts);
+    uint32_t* out = &gl->indices[gl->nindices];
     for (int i = 0; i < nverts; i++)
-        gl->indices[gl->nindices++] = first + i;
+        out[i] = first + i;
+    gl->nindices += nverts;
 
     glnvg__convertPaint(gl, &frag, paint, scissor, 1.0f, fringe, -1.0f, 0.0f, 0);
     if (text) frag.type = PAINT_TYPE_TEXT;
