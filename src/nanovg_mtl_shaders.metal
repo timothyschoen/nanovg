@@ -50,21 +50,17 @@ typedef enum {
 typedef struct {
   float2 pos [[attribute(0)]];
   float4 tcoord [[attribute(1)]];
+  uint call [[attribute(2)]];
 } Vertex;
-
-// A 2x3 affine matrix applied to every vertex of a draw call, so a cached path can be
-// replayed at a new transform without the CPU rewriting its vertices. `row01` is
-// (a, b, c, d) and `offset` is (e, f); the identity is (1, 0, 0, 1) / (0, 0).
-typedef struct {
-  float4 row01;
-  float4 offset;
-} VertexTransform;
 
 typedef struct {
   float4 pos  [[position]];
-  float2 fpos;
   float2 ftcoord;
   float2 uv;
+  float2 scissorPos; // relative to the scissor
+  float2 paintPos;   // relative to the paint
+  uint call [[flat]];
+  float inverseScale [[flat]];
 } RasterizerData;
 
 typedef struct  {
@@ -83,6 +79,9 @@ typedef struct  {
   float offset;
   float lineLength;
   int stateData;
+  // 2x3 affine matrix applied to every vertex of the call, so a cached path can be replayed at a
+  // new transform without the CPU rewriting its vertices
+  float xform[6];
 } Uniforms;
 
 int getLineStyle(constant Uniforms& uniforms){
@@ -180,7 +179,7 @@ float inverseLerp(float a, float b, float value) {
 
 float3x3 transformInverse(const constant float t[6]) {
     float det = t[0] * t[3] + t[1] * -t[2];
-    if(det == 0.0f) float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1));
+    if(det == 0.0f) return float3x3(0.0f);
 
     float invdet = 1.0f / det;
     return float3x3(float3(t[3], -t[1], 0.0f),
@@ -195,9 +194,8 @@ float sdroundrect(float2 pt, float2 ext, float rad) {
 }
 
 float scissorMask(constant Uniforms& uniforms, float2 p) {
-  float2 sc = (abs((transformInverse(uniforms.scissorMat) * float3(p,1.0f)).xy));
-  float sc2 = sdroundrect(sc, uniforms.scissorExt, uniforms.scissorRadius) - 0.04f;
-  float sc3 = fwidth(sc2) * 0.5;
+  float sc2 = sdroundrect(p, uniforms.scissorExt, uniforms.scissorRadius) - 0.04f;
+  float sc3 = max(fwidth(sc2) * 0.5, 1e-6); // no scissor is an all-zero matrix
   return clamp(inverseLerp(sc3, -sc3, sc2), 0.0f, 1.0f);
 }
 
@@ -301,34 +299,33 @@ float superSDF(texture2d<float> tex, sampler samp, float2 st, float radius)
                   sdfCov(d01, s, radius) + sdfCov(d00, s, radius));
 }
 
-// Vertex Function
+// Vertex Function. One draw covers many calls, so every vertex has the index of its call
 vertex RasterizerData vertexShader(Vertex vert [[stage_in]],
                                    constant float2& viewSize [[buffer(1)]],
-                                   constant VertexTransform& xform [[buffer(2)]]) {
+                                   constant Uniforms* calls [[buffer(2)]]) {
   RasterizerData out;
+  constant Uniforms& uniforms = calls[vert.call];
+  constant float* xform = uniforms.xform;
 
-  // With the identity this is x*1 + y*0 + 0, which is exact, so uncached draws rasterize
-  // bit-for-bit the same as they did when the position was passed straight through.
-  float2 pos = float2(vert.pos.x * xform.row01.x + vert.pos.y * xform.row01.z + xform.offset.x,
-                      vert.pos.x * xform.row01.y + vert.pos.y * xform.row01.w + xform.offset.y);
+  // With the identity this is x*1 + y*0 + 0, which is exact
+  float2 pos = float2(vert.pos.x * xform[0] + vert.pos.y * xform[2] + xform[4],
+                      vert.pos.x * xform[1] + vert.pos.y * xform[3] + xform[5]);
+  float3x3 paintInverse = transformInverse(uniforms.paintMat);
 
   out.ftcoord = vert.tcoord.xy * 2.0;
   out.uv = vert.tcoord.zw;
-  // Stays the final device-space position, so the fragment shader's scissor and paint
-  // matrices keep working unchanged.
-  out.fpos = pos;
+  out.scissorPos = (transformInverse(uniforms.scissorMat) * float3(pos, 1.0)).xy;
+  out.paintPos = (paintInverse * float3(pos, 1.0)).xy;
+  out.call = vert.call;
+  out.inverseScale = length(paintInverse[0].xy);
   out.pos = float4(2.0 * pos.x / viewSize.x - 1.0,
                    1.0 - 2.0 * pos.y / viewSize.y,
                    0, 1);
   return out;
 }
 
-// Fragment function (AA)
-fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
-                                 constant Uniforms& uniforms [[buffer(0)]],
-                                 texture2d<float> texture [[texture(0)]],
-                                 sampler sampler [[sampler(0)]]) {
-  float scissor = scissorMask(uniforms, in.fpos);
+float4 shade(thread RasterizerData& in, constant Uniforms& uniforms, texture2d<float> texture, sampler sampler) {
+  float scissor = scissorMask(uniforms, in.scissorPos);
   if (scissor == 0) discard_fragment();
 
   switch(uniforms.type)
@@ -340,7 +337,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
     case MNVG_SHADER_FAST_ROUNDEDRECT:
     {
         float strokeAlpha = strokeMask(uniforms, in);
-        float2 pt = (transformInverse(uniforms.paintMat) * float3(in.fpos, 1.0)).xy;
+        float2 pt = in.paintPos;
         float oD = sdroundrect(pt, uniforms.extent, uniforms.radius) - 0.04f;
     	float outerD = fwidth(oD) * 0.5f;
     	float iD = sdroundrect(pt, uniforms.extent - float2(1.0f), uniforms.radius - 1.0f) - 0.04f;
@@ -360,7 +357,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
         float2 uvLine = float2(in.uv.x, revUVy * uniforms.lineLength);
         float seg = sdSegment(uvLine, float2(0.0f), float2(0.0f, uniforms.lineLength * 0.5f));
 
-        float zoom = 1.0f / length(transformInverse(uniforms.paintMat)[0].xy);
+        float zoom = 1.0f / in.inverseScale;
         float lineScale = mix(1.0, 2.0, smoothstep(1.0, 0.5, zoom));
         float innerSize = 0.22 * lineScale;
         float outerSize = 0.49 * lineScale;
@@ -411,7 +408,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
         }
     }
     case MNVG_SHADER_SMOOTH_GLOW: {
-        float2 pt = (transformInverse(uniforms.paintMat) * float3(in.fpos, 1.0)).xy;
+        float2 pt = in.paintPos;
         float blurRadius = clamp(uniforms.radius, 2.0, 20.0) + uniforms.feather;
         float distShadow = clamp(sigmoid(sdroundrect(pt, uniforms.extent - float2(blurRadius), blurRadius) / uniforms.feather), 0.0, 1.0);
         float distRect = clamp(sdroundrect(pt, uniforms.extent - float2(5.5), uniforms.radius), 0.0, 1.0);
@@ -426,7 +423,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
     }
     case MNVG_SHADER_OBJECT_RECT:
     {
-        float2 pt = (transformInverse(uniforms.paintMat) * float3(in.fpos,1.0f)).xy;
+        float2 pt = in.paintPos;
         int flagType = (uniforms.stateData >> 9) & 0x03;     // 2 bits
 
         float2 flagPoints[3];
@@ -499,7 +496,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
     }
     case MNVG_SHADER_FILLGRAD: {
         float strokeAlpha = strokeMask(uniforms, in);
-        float2 pt = (transformInverse(uniforms.paintMat) * float3(in.fpos, 1.0)).xy;
+        float2 pt = in.paintPos;
         float d = saturate((uniforms.feather * 0.5 + sdroundrect(pt, uniforms.extent, uniforms.radius))
                             / uniforms.feather);
         float4 color = mix(convertColour(uniforms.innerCol), convertColour(uniforms.outerCol), d);
@@ -510,7 +507,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
     case MNVG_SHADER_FILLIMG_ALPHA: {
         // Calculate alpha from texture
         float strokeAlpha = strokeMask(uniforms, in);
-        float2 pt = (transformInverse(uniforms.paintMat) * float3(in.fpos, 1.0)).xy / uniforms.extent;
+        float2 pt = in.paintPos / uniforms.extent;
         float4 color = texture.sample(sampler, float2(pt.x, getReverse(uniforms) ? 1.0f - pt.y : pt.y));
         float alpha = color.x;
         if (getTexType(uniforms) == MNVG_TEXTURE_ALPHA) alpha = color.r;
@@ -521,7 +518,7 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
     case MNVG_SHADER_FILLIMG:
     {
         float strokeAlpha = strokeMask(uniforms, in);
-        float2 pt = (transformInverse(uniforms.paintMat) * float3(in.fpos, 1.0)).xy / uniforms.extent;
+        float2 pt = in.paintPos / uniforms.extent;
         float4 color = sampleTextureAdaptive(texture, sampler, float2(pt.x, getReverse(uniforms) ? 1.0f - pt.y : pt.y));
 
         int texType = getTexType(uniforms);
@@ -534,4 +531,20 @@ fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
   }
 
   return 0;
+}
+
+// Fragment function (AA)
+fragment float4 fragmentShaderAA(RasterizerData in [[stage_in]],
+                                 constant Uniforms* calls [[buffer(0)]],
+                                 texture2d<float> texture [[texture(0)]],
+                                 sampler sampler [[sampler(0)]]) {
+  return shade(in, calls[in.call], texture, sampler);
+}
+
+// For drawing a single call. The GPU can load its uniforms ahead of time, which is faster for big fills
+fragment float4 fragmentShaderSingle(RasterizerData in [[stage_in]],
+                                     constant Uniforms& uniforms [[buffer(1)]],
+                                     texture2d<float> texture [[texture(0)]],
+                                     sampler sampler [[sampler(0)]]) {
+  return shade(in, uniforms, texture, sampler);
 }

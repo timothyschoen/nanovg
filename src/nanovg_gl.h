@@ -85,9 +85,9 @@ enum NVGimageFlagsGL {
 
 enum GLNVGuniformLoc {
     GLNVG_LOC_VIEWSIZE,
-    GLNVG_LOC_XFORM,
     GLNVG_LOC_TEX,
     GLNVG_LOC_FRAG,
+    GLNVG_LOC_SINGLE_CALL,
     GLNVG_MAX_LOCS
 };
 
@@ -138,39 +138,27 @@ struct GLNVGblend
 };
 typedef struct GLNVGblend GLNVGblend;
 
-enum GLNVGcallType {
-    GLNVG_NONE = 0,
-    GLNVG_FILL,
-    GLNVG_CONVEXFILL,
-    GLNVG_STROKE,
-    GLNVG_TRIANGLES,
-};
-
-struct GLNVGcall {
-    int type;
+// One or more consecutive fills, strokes or triangles that can be drawn at once. Its indices are
+// contiguous; for a stencil fill they are the shapes, then the fringes, then a quad covering both.
+struct GLNVGbatch {
+    int stencil;
+    int single; // index of the uniforms within the block if this is a single big fill, or -1
     int image;
-    int pathOffset;
-    int pathCount;
-    int triangleOffset;
-    int triangleCount;
-    int uniformOffset;
-    // 2x3 matrix the vertex shader applies to this call's vertices; identity for
-    // everything except a cached path replayed at a transform it was not saved at.
-    float xform[6];
+    int uniformBlock;
+    int indexOffset;
+    int indexCount;
+    int shapeCount;
+    float bounds[4]; // only for stencil fills, empty if unknown
     GLNVGblend blendFunc;
 };
-typedef struct GLNVGcall GLNVGcall;
+typedef struct GLNVGbatch GLNVGbatch;
+
+// A fill that covers more than this many points gets its own draw, see `SINGLE_CALL` in the shader
+static const float kGLNVGsingleFillArea = 150.0f * 150.0f;
 
 static const float kGLNVGidentityXform[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
 
-struct GLNVGpath {
-    int fillOffset;
-    int fillCount;
-    int strokeOffset;
-    int strokeCount;
-};
-typedef struct GLNVGpath GLNVGpath;
-
+// Mirrors the std140 layout of `Call` in the shaders
 struct GLNVGfragUniforms {
     float scissorMat[8];
     float paintMat[8];
@@ -187,11 +175,16 @@ struct GLNVGfragUniforms {
     float lineLength;
     float offset;
     int type;
+    int unused;
+    // 2x3 matrix the vertex shader applies to this call's vertices; identity for
+    // everything except a cached path replayed at a transform it was not saved at.
+    float xform[8];
 };
 typedef struct GLNVGfragUniforms GLNVGfragUniforms;
 
 struct GLNVGcontext {
     GLNVGshader shader;
+    GLNVGshader singleShader;
     GLNVGtexture* textures;
     float view[2];
     float devicePixelRatio;
@@ -200,21 +193,24 @@ struct GLNVGcontext {
     int textureId;
     GLuint vertBuf;
     GLuint vertArr;
+    GLuint vertCallBuf;
+    GLuint indexBuf;
     GLuint fragBuf;
-    int fragSize;
+    int callsPerBlock; // how many calls' uniforms fit in a uniform block
     int flags;
 
     // Per frame buffers
-    GLNVGcall* calls;
-    int ccalls;
-    int ncalls;
-    GLNVGpath* paths;
-    int cpaths;
-    int npaths;
+    GLNVGbatch* batches;
+    int cbatches;
+    int nbatches;
+    uint32_t* indices;
+    int cindices;
+    int nindices;
     struct NVGvertex* verts;
+    uint16_t* vertCalls; // for every vertex, the index of its uniforms within the uniform block
     int cverts;
     int nverts;
-    unsigned char* uniforms;
+    GLNVGfragUniforms* uniforms;
     int cuniforms;
     int nuniforms;
 
@@ -228,6 +224,8 @@ struct GLNVGcontext {
 
     int current_uniform_size;
     int current_vert_array_size;
+    int current_vert_call_size;
+    int current_index_size;
 
     int dummyTex;
 };
@@ -387,6 +385,7 @@ static int glnvg__createShader(GLNVGshader* shader, const char* header, const ch
 
     glBindAttribLocation(prog, 0, "vertex");
     glBindAttribLocation(prog, 1, "tcoord");
+    glBindAttribLocation(prog, 2, "call");
 
     glLinkProgram(prog);
     glGetProgramiv(prog, GL_LINK_STATUS, &status);
@@ -415,9 +414,9 @@ static void glnvg__deleteShader(GLNVGshader* shader)
 static void glnvg__getUniforms(GLNVGshader* shader)
 {
     shader->loc[GLNVG_LOC_VIEWSIZE] = glGetUniformLocation(shader->prog, "viewSize");
-    shader->loc[GLNVG_LOC_XFORM] = glGetUniformLocation(shader->prog, "xform");
     shader->loc[GLNVG_LOC_TEX] = glGetUniformLocation(shader->prog, "tex");
     shader->loc[GLNVG_LOC_FRAG] = glGetUniformBlockIndex(shader->prog, "frag");
+    shader->loc[GLNVG_LOC_SINGLE_CALL] = glGetUniformLocation(shader->prog, "singleCall");
 }
 
 static void glnvg__updateTexPixelStoreiVals(int alignement, int x, int y, int w)
@@ -593,7 +592,11 @@ int nvg__renderCreate(void* uptr)
     if (!nvg_checkGLVersion()) return 0;
 
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
-    int align = 4;
+    int maxBlockSize = 16384;
+
+    // Whole multiples of 16 satisfy any GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT
+    glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxBlockSize);
+    gl->callsPerBlock = std::min(maxBlockSize, 65536) / (int)sizeof(GLNVGfragUniforms) & ~15;
 
     // Construct the shader header with correct defines
     std::ostringstream shaderHeader;
@@ -605,6 +608,7 @@ int nvg__renderCreate(void* uptr)
 #endif
 
     shaderHeader << "#define NANOVG_GL3 1\n"
+    << "#define CALLS_PER_BLOCK                    " << gl->callsPerBlock << "\n"
     << "#define NSVG_SHADER_FILLGRAD               " << PAINT_TYPE_FILLGRAD << "\n"
     << "#define NSVG_SHADER_FILLIMG                " << PAINT_TYPE_FILLIMG << "\n"
     << "#define NSVG_SHADER_FILLCOLOR              " << PAINT_TYPE_FILLCOLOR << "\n"
@@ -621,36 +625,10 @@ int nvg__renderCreate(void* uptr)
     << "#define NSVG_TEXTURE_ALPHA                 " << NVG_TEXTURE_ALPHA << "\n"
     << "#define NSVG_TEXTURE_ARGB                  " << NVG_TEXTURE_ARGB << "\n"
     << "#define NSVG_TEXTURE_ARGB_SRGB             " << NVG_TEXTURE_ARGB_SRGB << "\n"
-    << "\n";
+    << "\n"
 
-    // xform is a 2x3 affine matrix, (a, b, c, d) then (e, f), applied to every vertex of
-    // the draw call so a cached path can be replayed at a new transform without the CPU
-    // rewriting its vertices. With the identity the math is x*1 + y*0 + 0, which is exact,
-    // so ordinary draws rasterize exactly as they did when vertex was used directly.
-    static char const* fillVertShader = R"(
-        uniform vec2 viewSize;
-        uniform vec4 xform[2];
-        in vec2 vertex;
-        in vec4 tcoord;
-        out vec2 ftcoord;
-        out vec2 fpos;
-        smooth out vec2 uv;
-
-        void main(void) {
-            vec2 pos = vec2(vertex.x*xform[0].x + vertex.y*xform[0].z + xform[1].x,
-                            vertex.x*xform[0].y + vertex.y*xform[0].w + xform[1].y);
-            ftcoord = tcoord.xy * 2.0f;
-            uv = tcoord.zw;
-            // Still the final device-space position, so the fragment shader's scissor and
-            // paint matrices keep working unchanged.
-            fpos = pos;
-            gl_Position = vec4(2.0f*pos.x/viewSize.x - 1.0f, 1.0f - 2.0f*pos.y/viewSize.y, 0.f, 1.f);
-        }
-    )";
-
-    std::stringstream fillFragShader;
-
-    fillFragShader << R"(
+    // One draw covers many calls: every vertex carries the index of its call, for looking up the rest
+    << R"(
         #ifdef GL_ES
         precision highp float;
         precision highp int;
@@ -662,28 +640,82 @@ int nvg__renderCreate(void* uptr)
             float t0, t1, t2, t3, t4, t5;
         };
 
-        layout(std140) uniform frag {
+        struct Call
+        {
             affine_transform scissorMat;
             affine_transform paintMat;
-            int innerCol;
-            int outerCol;
-            int dashCol;
-            int stateData;
-            vec2 scissorExt;
-            vec2 extent;
-            float radius;
-            float feather;
-            float strokeMult;
-            float scissorRadius;
+            ivec4 colours; // inner, outer, dash, state
+            vec4 extents;  // scissor, paint
+            vec4 shape;    // radius, feather, stroke multiplier, scissor radius
             float lineLength;
             float offset;
             int type;
+            vec4 xform[2];
         };
+
+        layout(std140) uniform frag {
+            Call calls[CALLS_PER_BLOCK];
+        };
+    )";
+
+    // xform is a 2x3 affine matrix, (a, b, c, d) then (e, f), so a cached path can be replayed at a
+    // new transform without the CPU rewriting its vertices. With the identity the math is
+    // x*1 + y*0 + 0, which is exact.
+    static char const* fillVertShader = R"(
+        uniform vec2 viewSize;
+        in vec2 vertex;
+        in vec4 tcoord;
+        in uint call;
+        out vec4 texCoords;
+        out vec4 localPos; // relative to the scissor, relative to the paint
+        flat out int callIndex;
+        flat out float inverseScale;
+
+        mat3 transformInverse(const affine_transform t) {
+            float det = t.t0 * t.t3 - t.t1 * t.t2;
+            if(det == 0.0f) return mat3(0.0f);
+
+            float invdet = 1.0f / det;
+
+            return mat3(
+                vec3(t.t3 * invdet, -t.t1 * invdet, 0.0f),
+                vec3(-t.t2 * invdet, t.t0 * invdet, 0.0f),
+                vec3((t.t2 * t.t5 - t.t3 * t.t4) * invdet, (t.t1 * t.t4 - t.t0 * t.t5) * invdet, 1.0f));
+        }
+
+        void main(void) {
+            callIndex = int(call);
+            vec4 m = calls[callIndex].xform[0];
+            vec2 pos = vec2(vertex.x*m.x + vertex.y*m.z + calls[callIndex].xform[1].x,
+                            vertex.x*m.y + vertex.y*m.w + calls[callIndex].xform[1].y);
+            mat3 paintInverse = transformInverse(calls[callIndex].paintMat);
+            texCoords = vec4(tcoord.xy * 2.0f, tcoord.zw);
+            localPos = vec4((transformInverse(calls[callIndex].scissorMat) * vec3(pos, 1.0f)).xy, (paintInverse * vec3(pos, 1.0f)).xy);
+            inverseScale = length(paintInverse[0].xy);
+            gl_Position = vec4(2.0f*pos.x/viewSize.x - 1.0f, 1.0f - 2.0f*pos.y/viewSize.y, 0.f, 1.f);
+        }
+    )";
+
+    std::stringstream fillFragShader;
+
+    fillFragShader << R"(
         uniform sampler2D tex;
-        in vec2 ftcoord;
-        in vec2 fpos;
-        smooth in vec2 uv;
+        in vec4 texCoords;
+        in vec4 localPos;
+    #ifdef SINGLE_CALL // The GPU can load the uniforms ahead of time, which is faster for big fills
+        uniform int singleCall;
+        #define callIndex singleCall
+    #else
+        flat in int callIndex;
+    #endif
+        flat in float inverseScale;
         out vec4 outColor;
+
+        // Set at the start of main
+        vec2 ftcoord, uv, scissorPos, paintPos;
+        int innerCol, outerCol, dashCol, stateData, type;
+        vec2 scissorExt, extent;
+        float radius, feather, strokeMult, scissorRadius, lineLength, offset;
 
         vec4 getRawColour(int bgra){
             return vec4(
@@ -721,17 +753,6 @@ int nvg__renderCreate(void* uptr)
         float inverseLerp(float a, float b, float value) {
             return (value - a) / (b - a);
         }
-        mat3 transformInverse(const affine_transform t) {
-            float det = t.t0 * t.t3 - t.t1 * t.t2;
-            if(det == 0.0f) return mat3(0.0f);
-
-            float invdet = 1.0f / det;
-
-            return mat3(
-                vec3(t.t3 * invdet, -t.t1 * invdet, 0.0f),
-                vec3(-t.t2 * invdet, t.t0 * invdet, 0.0f),
-                vec3((t.t2 * t.t5 - t.t3 * t.t4) * invdet, (t.t1 * t.t4 - t.t0 * t.t5) * invdet, 1.0f));
-        }
         vec4 normalBlend(vec4 src, vec4 dst) {
             float finalAlpha = src.a + dst.a * (1.0 - src.a);
             return vec4((src.rgb * src.a + dst.rgb * dst.a * (1.0 - src.a)) / finalAlpha, finalAlpha);
@@ -749,9 +770,8 @@ int nvg__renderCreate(void* uptr)
             return 1.0 / (1.0 + exp(-t));
         }
         // Calculate scissor path with rounded corners
-        float scissorMask(vec2 p, float rad) {
-            vec2 sc = (abs((transformInverse(scissorMat) * vec3(p,1.0f)).xy));
-            float sc2 = sdroundrect(sc, scissorExt, rad) - 0.04f;
+        float scissorMask() {
+            float sc2 = sdroundrect(scissorPos, scissorExt, scissorRadius) - 0.04f;
             float sc3 = fwidth(sc2) * 0.5;
             return clamp(inverseLerp(sc3, -sc3, sc2), 0.0f, 1.0f);
         }
@@ -902,14 +922,35 @@ int nvg__renderCreate(void* uptr)
 
         )" << R"(
         void main(void) {
+            ftcoord = texCoords.xy;
+            uv = texCoords.zw;
+            scissorPos = localPos.xy;
+            paintPos = localPos.zw;
+            ivec4 colours = calls[callIndex].colours;
+            innerCol = colours.x;
+            outerCol = colours.y;
+            dashCol = colours.z;
+            stateData = colours.w;
+            vec4 extents = calls[callIndex].extents;
+            scissorExt = extents.xy;
+            extent = extents.zw;
+            vec4 shape = calls[callIndex].shape;
+            radius = shape.x;
+            feather = shape.y;
+            strokeMult = shape.z;
+            scissorRadius = shape.w;
+            lineLength = calls[callIndex].lineLength;
+            offset = calls[callIndex].offset;
+            type = calls[callIndex].type;
+
             vec4 result;
-            float scissor = scissorMask(fpos, scissorRadius);
+            float scissor = scissorMask();
             if(scissor == 0.0f) {
                 outColor = vec4(0, 0, 0, 0);
             }
             switch(type) {
             case NSVG_SHADER_FAST_ROUNDEDRECT: {
-                vec2 pt = (transformInverse(paintMat) * vec3(fpos,1.0f)).xy;
+                vec2 pt = paintPos;
 
                 float oD = sdroundrect(pt, extent, radius) - 0.04f;
                 float outerD = fwidth(oD) * 0.5f;
@@ -922,7 +963,7 @@ int nvg__renderCreate(void* uptr)
                 return;
             }
             case NSVG_SHADER_OBJECT_RECT: {
-                vec2 pt = (transformInverse(paintMat) * vec3(fpos,1.0f)).xy;
+                vec2 pt = paintPos;
 
                 int flagType = (stateData >> 9) & 0x03;     // 2 bits
                 float flagSize = 5.0f;
@@ -999,7 +1040,7 @@ int nvg__renderCreate(void* uptr)
                 float revUVy = (getReverse()) ? 0.5f - uv.y : uv.y;
                 vec2 uvLine = vec2(uv.x, revUVy * lineLength);
 
-                float zoom = 1.0f / length(transformInverse(paintMat)[0].xy);
+                float zoom = 1.0f / inverseScale;
                 float lineScale = mix(1.0, 2.0, smoothstep(1.0, 0.5, zoom));
                 float innerSize = 0.22 * lineScale;
                 float outerSize = 0.49 * lineScale;
@@ -1055,7 +1096,7 @@ int nvg__renderCreate(void* uptr)
                 return;
             }
             case NSVG_SMOOTH_GLOW: {
-                vec2 pt = (transformInverse(paintMat) * vec3(fpos, 1.0)).xy;
+                vec2 pt = paintPos;
 
                 float blurRadius = clamp(radius, 2.0f, 20.0f) + feather;
                 float distShadow = clamp(sigmoid(sdroundrect(pt, extent - vec2(blurRadius), blurRadius) / feather), 0.0f, 1.0f);
@@ -1067,7 +1108,7 @@ int nvg__renderCreate(void* uptr)
             }
             case NSVG_SHADER_FILLGRAD: {
                 // Calculate gradient color using box gradient
-                vec2 pt = (transformInverse(paintMat) * vec3(fpos,1.0f)).xy;
+                vec2 pt = paintPos;
 
                 int lineStyle = getLineStyle();
                 float strokeAlpha = strokeMask(lineStyle);
@@ -1080,7 +1121,7 @@ int nvg__renderCreate(void* uptr)
             }
             case NSVG_SHADER_FILLIMG: {
                 // Calculate color from texture
-                vec2 pt = (transformInverse(paintMat) * vec3(fpos,1.0f)).xy / extent;
+                vec2 pt = paintPos / extent;
                 float strokeAlpha = strokeMask(getLineStyle());
                 vec4 color = sampleTextureAdaptive(tex, vec2(pt.x, getReverse() ? 1.0f - pt.y : pt.y));
 
@@ -1094,7 +1135,7 @@ int nvg__renderCreate(void* uptr)
             }
             case NSVG_SHADER_FILLIMG_ALPHA: {
                 // Calculate alpha from texture
-                vec2 pt = (transformInverse(paintMat) * vec3(fpos,1.0f)).xy / extent;
+                vec2 pt = paintPos / extent;
                 float strokeAlpha = strokeMask(getLineStyle());
                 vec4 color = texture(tex, pt);
                 float alpha = color.a;
@@ -1116,23 +1157,26 @@ int nvg__renderCreate(void* uptr)
 
     glnvg__checkError(gl, "init");
 
-    if (glnvg__createShader(&gl->shader, shaderHeader.str().c_str(), fillVertShader, fillFragShader.str().c_str()) == 0)
+    const std::string header = shaderHeader.str(), singleHeader = header + "\n#define SINGLE_CALL\n", fragShader = fillFragShader.str();
+    if (glnvg__createShader(&gl->shader, header.c_str(), fillVertShader, fragShader.c_str()) == 0
+        || glnvg__createShader(&gl->singleShader, singleHeader.c_str(), fillVertShader, fragShader.c_str()) == 0)
         return 0;
 
     glnvg__checkError(gl, "uniform locations");
     glnvg__getUniforms(&gl->shader);
+    glnvg__getUniforms(&gl->singleShader);
 
     // Create dynamic vertex array
 
     glGenVertexArrays(1, &gl->vertArr);
     glGenBuffers(1, &gl->vertBuf);
+    glGenBuffers(1, &gl->vertCallBuf);
+    glGenBuffers(1, &gl->indexBuf);
 
     // Create UBOs
     glUniformBlockBinding(gl->shader.prog, gl->shader.loc[GLNVG_LOC_FRAG], GLNVG_FRAG_BINDING);
+    glUniformBlockBinding(gl->singleShader.prog, gl->singleShader.loc[GLNVG_LOC_FRAG], GLNVG_FRAG_BINDING);
     glGenBuffers(1, &gl->fragBuf);
-    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
-
-    gl->fragSize = sizeof(GLNVGfragUniforms) + align - sizeof(GLNVGfragUniforms) % align;
 
     // Some platforms does not allow to have samples to unset textures.
     // Create empty one which is bound when there's no texture specified.
@@ -1220,31 +1264,6 @@ static int glnvg__convertPaint(GLNVGcontext* gl, GLNVGfragUniforms* frag, NVGpai
     return 1;
 }
 
-static GLNVGfragUniforms* nvg__fragUniformPtr(GLNVGcontext* gl, int i);
-
-static void glnvg__setUniforms(GLNVGcontext* gl, int uniformOffset, int image)
-{
-    // Bind the uniform buffer only if it's not already bound
-    static int lastUniformOffset = -1;
-    if (uniformOffset != lastUniformOffset) {
-        glBindBufferRange(GL_UNIFORM_BUFFER, GLNVG_FRAG_BINDING, gl->fragBuf, uniformOffset, sizeof(GLNVGfragUniforms));
-        lastUniformOffset = uniformOffset;
-    }
-
-    // Determine which texture to use
-    GLNVGtexture* tex = (image != 0) ? glnvg__findTexture(gl, image) : glnvg__findTexture(gl, gl->dummyTex);
-
-    // Bind the texture only if it's not already bound
-    static GLuint lastTexture = 0;
-    GLuint newTexture = (tex != NULL) ? tex->tex : 0;
-    if (newTexture != lastTexture) {
-        glBindTexture(GL_TEXTURE_2D, newTexture);
-        lastTexture = newTexture;
-    }
-
-    glnvg__checkError(gl, "tex paint tex");
-}
-
 void nvg__renderViewport(void* uptr, float width, float height, float devicePixelRatio)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
@@ -1253,10 +1272,32 @@ void nvg__renderViewport(void* uptr, float width, float height, float devicePixe
     gl->devicePixelRatio = devicePixelRatio;
 }
 
-static void glnvg__fill(GLNVGcontext* gl, GLNVGcall* call)
+static void glnvg__drawIndices(int offset, int count)
 {
-    GLNVGpath* paths = &gl->paths[call->pathOffset];
-    int i, npaths = call->pathCount;
+    if (count > 0)
+        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, (const GLvoid*)(offset * sizeof(uint32_t)));
+}
+
+// Whether `next` can go through the stencil passes together with fills that cover `area`. Adds it to `area` if so
+static bool glnvg__joinStencilFill(float* area, const GLNVGbatch* batch, const GLNVGbatch* next)
+{
+    const float* b = next->bounds;
+    const bool disjoint = b[2] < area[0] || b[0] > area[2] || b[3] < area[1] || b[1] > area[3];
+    if (!next->stencil || !disjoint || area[0] >= area[2] || b[0] >= b[2] || next->image != batch->image
+        || next->uniformBlock != batch->uniformBlock || memcmp(&next->blendFunc, &batch->blendFunc, sizeof(batch->blendFunc)) != 0)
+        return false;
+
+    area[0] = std::min(area[0], b[0]);
+    area[1] = std::min(area[1], b[1]);
+    area[2] = std::max(area[2], b[2]);
+    area[3] = std::max(area[3], b[3]);
+    return true;
+}
+
+static void glnvg__stencilFills(GLNVGcontext* gl, const GLNVGbatch* fills, int count)
+{
+    const int coverCount = 6;
+    int i;
 
     // Draw shapes
     glEnable(GL_STENCIL_TEST);
@@ -1264,72 +1305,35 @@ static void glnvg__fill(GLNVGcontext* gl, GLNVGcall* call)
     glnvg__stencilFunc(gl, GL_ALWAYS, 0, 0xff);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
-    // set bindpoint for solid loc
-    glnvg__setUniforms(gl, call->uniformOffset, 0);
-    glnvg__checkError(gl, "fill simple");
-
     glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR_WRAP);
     glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
     glDisable(GL_CULL_FACE);
-    for (i = 0; i < npaths; i++)
-        glDrawArrays(GL_TRIANGLE_FAN, paths[i].fillOffset, paths[i].fillCount);
+    for (i = 0; i < count; i++)
+        glnvg__drawIndices(fills[i].indexOffset, fills[i].shapeCount);
     glEnable(GL_CULL_FACE);
 
-    // Draw anti-aliased pixels
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-    glnvg__setUniforms(gl, call->uniformOffset + gl->fragSize, call->image);
-    glnvg__checkError(gl, "fill fill");
-
-    // Anti-aliasing
+    // Draw anti-aliased fringes
     glnvg__stencilFunc(gl, GL_EQUAL, 0x00, 0xff);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-    // Draw fringes
-    for (i = 0; i < npaths; i++)
-        glDrawArrays(GL_TRIANGLE_STRIP, paths[i].strokeOffset, paths[i].strokeCount);
+    for (i = 0; i < count; i++)
+        glnvg__drawIndices(fills[i].indexOffset + fills[i].shapeCount, fills[i].indexCount - fills[i].shapeCount - coverCount);
 
-    // Draw fill
+    // Draw fills
     glnvg__stencilFunc(gl, GL_NOTEQUAL, 0x0, 0xff);
     glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
-    glDrawArrays(GL_TRIANGLE_STRIP, call->triangleOffset, call->triangleCount);
+    for (i = 0; i < count; i++)
+        glnvg__drawIndices(fills[i].indexOffset + fills[i].indexCount - coverCount, coverCount);
 
     glDisable(GL_STENCIL_TEST);
-}
-
-static void glnvg__convexFill(GLNVGcontext* gl, GLNVGcall* call)
-{
-    GLNVGpath* paths = &gl->paths[call->pathOffset];
-    int i, npaths = call->pathCount;
-
-    glnvg__setUniforms(gl, call->uniformOffset, call->image);
-    glnvg__checkError(gl, "convex fill");
-
-    for (i = 0; i < npaths; i++) {
-        glDrawArrays(GL_TRIANGLE_FAN, paths[i].fillOffset, paths[i].fillCount);
-        // Draw fringes
-        if (paths[i].strokeCount > 0) {
-            glDrawArrays(GL_TRIANGLE_STRIP, paths[i].strokeOffset, paths[i].strokeCount);
-        }
-    }
-}
-
-static void glnvg__stroke(GLNVGcontext* gl, GLNVGcall* call)
-{
-    GLNVGpath* paths = &gl->paths[call->pathOffset];
-    int npaths = call->pathCount, i;
-
-    glnvg__setUniforms(gl, call->uniformOffset, call->image);
-    glnvg__checkError(gl, "stroke fill");
-    // Draw Strokes
-    for (i = 0; i < npaths; i++)
-        glDrawArrays(GL_TRIANGLE_STRIP, paths[i].strokeOffset, paths[i].strokeCount);
 }
 
 void nvg__renderCancel(void* uptr) {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
     gl->nverts = 0;
-    gl->npaths = 0;
-    gl->ncalls = 0;
+    gl->nindices = 0;
+    gl->nbatches = 0;
     gl->nuniforms = 0;
 }
 
@@ -1352,16 +1356,25 @@ static GLNVGblend glnvg__blendCompositeOperation(NVGcompositeOperationState op)
     return blend;
 }
 
+// Only reallocates if the data doesn't fit in the current buffer
+static void glnvg__upload(GLenum target, GLuint buffer, int* capacity, int needed, const void* data, int size)
+{
+    glBindBuffer(target, buffer);
+    if (needed > *capacity) {
+        glBufferData(target, needed, NULL, GL_DYNAMIC_DRAW);
+        *capacity = needed;
+    }
+    glBufferSubData(target, 0, size, data);
+}
+
 void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
     int i;
 
-    if (gl->ncalls > 0) {
+    if (gl->nbatches > 0) {
 
         // Setup require GL state.
-        glUseProgram(gl->shader.prog);
-
         glDisable(GL_SCISSOR_TEST);
         glClear(GL_STENCIL_BUFFER_BIT);
         glEnable(GL_SCISSOR_TEST);
@@ -1390,30 +1403,23 @@ void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
         gl->blendFunc.dstRGB = GL_INVALID_ENUM;
         gl->blendFunc.dstAlpha = GL_INVALID_ENUM;
 
-        // Upload UBO
-        // Only reallocate if buffer size is larger than current size
-        // Else substitute the buffer into the current buffer
-        glBindBuffer(GL_UNIFORM_BUFFER, gl->fragBuf);
-        int uniform_size = gl->nuniforms * gl->fragSize;
-        if (uniform_size > gl->current_uniform_size) {
-            glBufferData(GL_UNIFORM_BUFFER, uniform_size, gl->uniforms, GL_DYNAMIC_DRAW);
-            gl->current_uniform_size = uniform_size;
-        }
-        else
-            glBufferSubData(GL_UNIFORM_BUFFER, 0, uniform_size, gl->uniforms);
+        // The bound range always spans a whole uniform block, so the buffer has to as well
+        const int blockSize = gl->callsPerBlock * sizeof(GLNVGfragUniforms);
+        const int blocks = (gl->nuniforms + gl->callsPerBlock - 1) / gl->callsPerBlock;
+        glnvg__upload(GL_UNIFORM_BUFFER, gl->fragBuf, &gl->current_uniform_size, blocks * blockSize,
+                      gl->uniforms, gl->nuniforms * sizeof(GLNVGfragUniforms));
 
-        // Upload vertex data
-        // Only reallocate if buffer size is larger than current size
-        // Else substitute the buffer into the current buffer
         glBindVertexArray(gl->vertArr);
-        glBindBuffer(GL_ARRAY_BUFFER, gl->vertBuf);
-        int array_size = gl->nverts * sizeof(NVGvertex);
-        if (array_size > gl->current_vert_array_size){
-            glBufferData(GL_ARRAY_BUFFER, array_size, gl->verts, GL_DYNAMIC_DRAW);
-            gl->current_vert_array_size = array_size;
-        }
-        else
-            glBufferSubData(GL_ARRAY_BUFFER, 0, array_size, gl->verts);
+        const int indexSize = gl->nindices * sizeof(uint32_t);
+        glnvg__upload(GL_ELEMENT_ARRAY_BUFFER, gl->indexBuf, &gl->current_index_size, indexSize, gl->indices, indexSize);
+
+        const int vertCallSize = gl->nverts * sizeof(uint16_t);
+        glnvg__upload(GL_ARRAY_BUFFER, gl->vertCallBuf, &gl->current_vert_call_size, vertCallSize, gl->vertCalls, vertCallSize);
+        glEnableVertexAttribArray(2);
+        glVertexAttribIPointer(2, 1, GL_UNSIGNED_SHORT, sizeof(uint16_t), (const GLvoid*)0);
+
+        const int vertSize = gl->nverts * sizeof(NVGvertex);
+        glnvg__upload(GL_ARRAY_BUFFER, gl->vertBuf, &gl->current_vert_array_size, vertSize, gl->verts, vertSize);
 
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
@@ -1421,98 +1427,46 @@ void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
         glVertexAttribPointer(1, 4, GL_SHORT, GL_TRUE, sizeof(NVGvertex), (const GLvoid*)(0 + 2*sizeof(float)));
 
         // Set view and texture just once per frame.
-        glUniform1i(gl->shader.loc[GLNVG_LOC_TEX], 0);
-        glUniform2fv(gl->shader.loc[GLNVG_LOC_VIEWSIZE], 1, gl->view);
+        for (const GLNVGshader* shader : { &gl->singleShader, &gl->shader }) {
+            glUseProgram(shader->prog);
+            glUniform1i(shader->loc[GLNVG_LOC_TEX], 0);
+            glUniform2fv(shader->loc[GLNVG_LOC_VIEWSIZE], 1, gl->view);
+        }
 
-        glBindBuffer(GL_UNIFORM_BUFFER, gl->fragBuf);
-
-        // Seeded so the first call always uploads; setting it once per frame is not
-        // enough because the uniform is per-call state.
-        float lastXform[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-
-        for (i = 0; i < gl->ncalls; i++)
+        int boundBlock = -1;
+        for (i = 0; i < gl->nbatches; i++)
         {
-            GLNVGcall* call = &gl->calls[i];
+            GLNVGbatch* batch = &gl->batches[i];
 
-            glnvg__blendFuncSeparate(gl, &call->blendFunc);
+            glnvg__blendFuncSeparate(gl, &batch->blendFunc);
 
-            // A run of ordinary (identity) draws costs one memcmp each and no GL call.
-            if (memcmp(lastXform, call->xform, sizeof(lastXform)) != 0)
-            {
-                float packed[8] = {
-                    call->xform[0], call->xform[1], call->xform[2], call->xform[3],
-                    call->xform[4], call->xform[5], 0.0f, 0.0f
-                };
-                glUniform4fv(gl->shader.loc[GLNVG_LOC_XFORM], 2, packed);
-                memcpy(lastXform, call->xform, sizeof(lastXform));
+            if (batch->uniformBlock != boundBlock) {
+                boundBlock = batch->uniformBlock;
+                glBindBufferRange(GL_UNIFORM_BUFFER, GLNVG_FRAG_BINDING, gl->fragBuf, boundBlock * blockSize, blockSize);
             }
 
-            switch (call->type)
-            {
-                case GLNVG_FILL:
-                    glnvg__fill(gl, call);
-                    break;
+            GLNVGtexture* tex = glnvg__findTexture(gl, batch->image != 0 ? batch->image : gl->dummyTex);
+            glnvg__bindTexture(gl, tex != NULL ? tex->tex : 0);
 
-                case GLNVG_CONVEXFILL:
-                    glnvg__convexFill(gl, call);
-                    break;
+            if (batch->stencil) {
+                float area[4];
+                memcpy(area, batch->bounds, sizeof(area));
+                while (i + 1 < gl->nbatches && glnvg__joinStencilFill(area, batch, &gl->batches[i + 1]))
+                    i++;
+                glnvg__stencilFills(gl, batch, (int)(&gl->batches[i] - batch) + 1);
+            } else if (batch->single >= 0) {
+                glUseProgram(gl->singleShader.prog);
+                glUniform1i(gl->singleShader.loc[GLNVG_LOC_SINGLE_CALL], batch->single);
+                glnvg__drawIndices(batch->indexOffset, batch->indexCount);
+                glUseProgram(gl->shader.prog);
+            } else
+                glnvg__drawIndices(batch->indexOffset, batch->indexCount);
 
-                case GLNVG_STROKE:
-                    glnvg__stroke(gl, call);
-                    break;
-
-                case GLNVG_TRIANGLES:
-                {
-                    const int first = call->triangleOffset;
-                    int count = call->triangleCount;
-
-                    GLNVGfragUniforms* uniforms =
-                        nvg__fragUniformPtr(gl, call->uniformOffset);
-
-                    while (i + 1 < gl->ncalls)
-                    {
-                        GLNVGcall* next = &gl->calls[i + 1];
-
-                        if (next->type != GLNVG_TRIANGLES)
-                            break;
-
-                        const bool contiguous = next->triangleOffset == first + count;
-                        const bool sameImage = next->image == call->image;
-                        const bool sameBlend = memcmp(&next->blendFunc, &call->blendFunc, sizeof(call->blendFunc)) == 0;
-                        GLNVGfragUniforms* nextUniforms = nvg__fragUniformPtr(gl, next->uniformOffset);
-                        const bool sameUniforms = memcmp(uniforms, nextUniforms, sizeof(GLNVGfragUniforms)) == 0;
-                        const bool sameXform = memcmp(next->xform, call->xform, sizeof(call->xform)) == 0;
-
-                        if (!contiguous || !sameImage || !sameBlend || !sameUniforms || !sameXform)
-                        {
-                            break;
-                        }
-
-                        count += next->triangleCount;
-                        ++i;
-                    }
-
-                    glnvg__setUniforms(
-                        gl,
-                        call->uniformOffset,
-                        call->image);
-
-                    glnvg__checkError(gl, "triangles fill");
-
-                    glDrawArrays(
-                        GL_TRIANGLES,
-                        first,
-                        count);
-
-                    break;
-                }
-
-                default:
-                    break;
-            }
+            glnvg__checkError(gl, "draw batch");
         }
         glDisableVertexAttribArray(0);
         glDisableVertexAttribArray(1);
+        glDisableVertexAttribArray(2);
         glBindVertexArray(0);
 
         glDisable(GL_CULL_FACE);
@@ -1523,88 +1477,109 @@ void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
 
     // Reset calls
     gl->nverts = 0;
-    gl->npaths = 0;
-    gl->ncalls = 0;
+    gl->nindices = 0;
+    gl->nbatches = 0;
     gl->nuniforms = 0;
 }
 
-static int glnvg__maxVertCount(const NVGpath* paths, int npaths)
+// Reserves room for one more call
+static bool glnvg__alloc(GLNVGcontext* gl, int nverts, int nindices)
 {
-    int i, count = 0;
-    for (i = 0; i < npaths; i++) {
-        count += paths[i].nfill;
-        count += paths[i].nstroke;
-    }
-    return count;
-}
-
-static GLNVGcall* glnvg__allocCall(GLNVGcontext* gl)
-{
-    GLNVGcall* ret = NULL;
-    if (gl->ncalls+1 > gl->ccalls) {
-        GLNVGcall* calls;
-        int ccalls = glnvg__maxi(gl->ncalls+1, 128) + gl->ccalls/2; // 1.5x Overallocate
-        calls = (GLNVGcall*)realloc(gl->calls, sizeof(GLNVGcall) * ccalls);
-        if (calls == NULL) return NULL;
-        gl->calls = calls;
-        gl->ccalls = ccalls;
-    }
-    ret = &gl->calls[gl->ncalls++];
-    memset(ret, 0, sizeof(GLNVGcall));
-    return ret;
-}
-
-static int glnvg__allocPaths(GLNVGcontext* gl, int n)
-{
-    int ret = 0;
-    if (gl->npaths+n > gl->cpaths) {
-        GLNVGpath* paths;
-        int cpaths = glnvg__maxi(gl->npaths + n, 128) + gl->cpaths/2; // 1.5x Overallocate
-        paths = (GLNVGpath*)realloc(gl->paths, sizeof(GLNVGpath) * cpaths);
-        if (paths == NULL) return -1;
-        gl->paths = paths;
-        gl->cpaths = cpaths;
-    }
-    ret = gl->npaths;
-    gl->npaths += n;
-    return ret;
-}
-
-static int glnvg__allocVerts(GLNVGcontext* gl, int n)
-{
-    int ret = 0;
-    if (gl->nverts+n > gl->cverts) {
-        NVGvertex* verts;
-        int cverts = glnvg__maxi(gl->nverts + n, 4096) + gl->cverts/2; // 1.5x Overallocate
-        verts = (NVGvertex*)realloc(gl->verts, sizeof(NVGvertex) * cverts);
-        if (verts == NULL) return -1;
-        gl->verts = verts;
-        gl->cverts = cverts;
-    }
-    ret = gl->nverts;
-    gl->nverts += n;
-    return ret;
-}
-
-static int glnvg__allocFragUniforms(GLNVGcontext* gl, int n)
-{
-    int ret = 0, structSize = gl->fragSize;
-    if (gl->nuniforms+n > gl->cuniforms) {
-        unsigned char* uniforms;
-        int cuniforms = glnvg__maxi(gl->nuniforms+n, 128) + gl->cuniforms/2; // 1.5x Overallocate
-        uniforms = (unsigned char*)realloc(gl->uniforms, structSize * cuniforms);
-        if (uniforms == NULL) return -1;
+    if (gl->nuniforms + 1 > gl->cuniforms) {
+        int cuniforms = glnvg__maxi(gl->nuniforms + 1, 128) + gl->cuniforms / 2; // 1.5x Overallocate
+        GLNVGfragUniforms* uniforms = (GLNVGfragUniforms*)realloc(gl->uniforms, sizeof(GLNVGfragUniforms) * cuniforms);
+        if (uniforms == NULL) return false;
         gl->uniforms = uniforms;
         gl->cuniforms = cuniforms;
     }
-    ret = gl->nuniforms * structSize;
-    gl->nuniforms += n;
-    return ret;
+    if (gl->nverts + nverts > gl->cverts) {
+        int cverts = glnvg__maxi(gl->nverts + nverts, 4096) + gl->cverts / 2;
+        NVGvertex* verts = (NVGvertex*)realloc(gl->verts, sizeof(NVGvertex) * cverts);
+        if (verts == NULL) return false;
+        gl->verts = verts;
+        uint16_t* vertCalls = (uint16_t*)realloc(gl->vertCalls, sizeof(uint16_t) * cverts);
+        if (vertCalls == NULL) return false;
+        gl->vertCalls = vertCalls;
+        gl->cverts = cverts;
+    }
+    if (gl->nindices + nindices > gl->cindices) {
+        int cindices = glnvg__maxi(gl->nindices + nindices, 8192) + gl->cindices / 2;
+        uint32_t* indices = (uint32_t*)realloc(gl->indices, sizeof(uint32_t) * cindices);
+        if (indices == NULL) return false;
+        gl->indices = indices;
+        gl->cindices = cindices;
+    }
+    return true;
 }
 
-static GLNVGfragUniforms* nvg__fragUniformPtr(GLNVGcontext* gl, int i)
+static int glnvg__addVerts(GLNVGcontext* gl, const NVGvertex* verts, int n)
 {
-    return (GLNVGfragUniforms*)&gl->uniforms[i];
+    const int first = gl->nverts;
+    memcpy(&gl->verts[first], verts, sizeof(NVGvertex) * n);
+    std::fill_n(&gl->vertCalls[first], n, (uint16_t)(gl->nuniforms % gl->callsPerBlock));
+    gl->nverts += n;
+    return first;
+}
+
+static void glnvg__addFan(GLNVGcontext* gl, const NVGvertex* verts, int n)
+{
+    if (n < 3) return;
+    const uint32_t first = glnvg__addVerts(gl, verts, n);
+    uint32_t* out = &gl->indices[gl->nindices];
+    for (int i = 2; i < n; i++) {
+        *out++ = first;
+        *out++ = first + i - 1;
+        *out++ = first + i;
+    }
+    gl->nindices += (n - 2) * 3;
+}
+
+static void glnvg__addStrip(GLNVGcontext* gl, const NVGvertex* verts, int n)
+{
+    if (n < 3) return;
+    const uint32_t first = glnvg__addVerts(gl, verts, n);
+    uint32_t* out = &gl->indices[gl->nindices];
+    for (int i = 0; i < n - 2; i++) {
+        // Every other triangle is flipped, to keep the same winding
+        *out++ = first + i + (i & 1);
+        *out++ = first + i + 1 - (i & 1);
+        *out++ = first + i + 2;
+    }
+    gl->nindices += (n - 2) * 3;
+}
+
+// Takes the uniforms that belong to the vertices added since the last call, and draws everything from
+// `indexOffset` on along with the previous batch if possible
+static GLNVGbatch* glnvg__addCall(GLNVGcontext* gl, const GLNVGfragUniforms* uniforms, const float* xform, int image,
+                           NVGcompositeOperationState compositeOperation, int indexOffset, int stencil, int shapeCount, bool single)
+{
+    const int block = gl->nuniforms / gl->callsPerBlock;
+    const int call = gl->nuniforms % gl->callsPerBlock;
+    const GLNVGblend blend = glnvg__blendCompositeOperation(compositeOperation);
+    GLNVGfragUniforms* dst = &gl->uniforms[gl->nuniforms++];
+    *dst = *uniforms;
+    memcpy(dst->xform, xform ? xform : kGLNVGidentityXform, 6 * sizeof(float));
+
+    if (gl->nbatches > 0 && !stencil && !single) {
+        GLNVGbatch* last = &gl->batches[gl->nbatches - 1];
+        if (!last->stencil && last->single < 0 && last->uniformBlock == block && memcmp(&last->blendFunc, &blend, sizeof(blend)) == 0
+            && (last->image == image || last->image == 0 || image == 0)) {
+            if (image != 0) last->image = image;
+            last->indexCount = gl->nindices - last->indexOffset;
+            return last;
+        }
+    }
+
+    if (gl->nbatches + 1 > gl->cbatches) {
+        int cbatches = glnvg__maxi(gl->nbatches + 1, 128) + gl->cbatches / 2; // 1.5x Overallocate
+        GLNVGbatch* batches = (GLNVGbatch*)realloc(gl->batches, sizeof(GLNVGbatch) * cbatches);
+        if (batches == NULL) return NULL;
+        gl->batches = batches;
+        gl->cbatches = cbatches;
+    }
+    GLNVGbatch* batch = &gl->batches[gl->nbatches++];
+    *batch = { stencil, single ? call : -1, image, block, indexOffset, gl->nindices - indexOffset, shapeCount, {}, blend };
+    return batch;
 }
 
 static void glnvg__vset(NVGvertex* vtx, float x, float y, float u, float v)
@@ -1620,170 +1595,82 @@ void nvg__renderFill(void* uptr, NVGpaint* paint, NVGcompositeOperationState com
                      const float* bounds, const float* xform, const NVGpath* paths, int npaths)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
-    GLNVGcall* call = glnvg__allocCall(gl);
-    NVGvertex* quad;
-    GLNVGfragUniforms* frag;
-    int i, maxverts, offset;
+    const int stencil = npaths != 1 || !paths[0].convex;
+    const bool single = !stencil && (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) > kGLNVGsingleFillArea;
+    const int indexOffset = gl->nindices;
+    int i, nverts = 4;
+    GLNVGfragUniforms frag;
 
-    if (call == NULL) return;
+    for (i = 0; i < npaths; i++)
+        nverts += paths[i].nfill + paths[i].nstroke;
+    if (!glnvg__alloc(gl, nverts, nverts * 3)) return;
 
-    call->type = GLNVG_FILL;
-    call->triangleCount = 4;
-    call->pathOffset = glnvg__allocPaths(gl, npaths);
-    if (call->pathOffset == -1) goto error;
-    call->pathCount = npaths;
-    call->image = paint->image;
-    call->blendFunc = glnvg__blendCompositeOperation(compositeOperation);
-    memcpy(call->xform, xform ? xform : kGLNVGidentityXform, sizeof(call->xform));
+    for (i = 0; i < npaths; i++)
+        glnvg__addFan(gl, paths[i].fill, paths[i].nfill);
+    const int shapeCount = gl->nindices - indexOffset;
+    for (i = 0; i < npaths; i++)
+        glnvg__addStrip(gl, paths[i].stroke, paths[i].nstroke);
 
-    if (npaths == 1 && paths[0].convex)
-    {
-        call->type = GLNVG_CONVEXFILL;
-        call->triangleCount = 0;    // Bounding box fill quad not needed for convex fill
-    }
-
-    // Allocate vertices for all the paths.
-    maxverts = glnvg__maxVertCount(paths, npaths) + call->triangleCount;
-    offset = glnvg__allocVerts(gl, maxverts);
-    if (offset == -1) goto error;
-
-    for (i = 0; i < npaths; i++) {
-        GLNVGpath* copy = &gl->paths[call->pathOffset + i];
-        const NVGpath* path = &paths[i];
-        memset(copy, 0, sizeof(GLNVGpath));
-        if (path->nfill > 0) {
-            copy->fillOffset = offset;
-            copy->fillCount = path->nfill;
-            memcpy(&gl->verts[offset], path->fill, sizeof(NVGvertex) * path->nfill);
-            offset += path->nfill;
-        }
-        if (path->nstroke > 0) {
-            copy->strokeOffset = offset;
-            copy->strokeCount = path->nstroke;
-            memcpy(&gl->verts[offset], path->stroke, sizeof(NVGvertex) * path->nstroke);
-            offset += path->nstroke;
-        }
-    }
-
-    // Setup uniforms for draw calls
-    if (call->type == GLNVG_FILL) {
-        // Quad
-        call->triangleOffset = offset;
-        quad = &gl->verts[call->triangleOffset];
+    if (stencil) {
+        NVGvertex quad[4];
         glnvg__vset(&quad[0], bounds[2], bounds[3], 0.5f, 1.0f);
         glnvg__vset(&quad[1], bounds[2], bounds[1], 0.5f, 1.0f);
         glnvg__vset(&quad[2], bounds[0], bounds[3], 0.5f, 1.0f);
         glnvg__vset(&quad[3], bounds[0], bounds[1], 0.5f, 1.0f);
-
-        call->uniformOffset = glnvg__allocFragUniforms(gl, 2);
-        if (call->uniformOffset == -1) goto error;
-        // Simple shader for stencil
-        frag = nvg__fragUniformPtr(gl, call->uniformOffset);
-        memset(frag, 0, sizeof(*frag));
-        // Fill shader
-        glnvg__convertPaint(gl, nvg__fragUniformPtr(gl, call->uniformOffset + gl->fragSize), paint, scissor, fringe, fringe, -1.0f, 0.0f, 0);
-    } else {
-        call->uniformOffset = glnvg__allocFragUniforms(gl, 1);
-        if (call->uniformOffset == -1) goto error;
-        // Fill shader
-        frag = nvg__fragUniformPtr(gl, call->uniformOffset);
-        glnvg__convertPaint(gl, frag, paint, scissor, fringe, fringe, -1.0f, 0.0f, 0);
+        glnvg__addStrip(gl, quad, 4);
     }
 
-    return;
-
-error:
-    // We get here if call alloc was ok, but something else is not.
-    // Roll back the last call to prevent drawing it.
-    if (gl->ncalls > 0) gl->ncalls--;
+    glnvg__convertPaint(gl, &frag, paint, scissor, fringe, fringe, -1.0f, 0.0f, 0);
+    GLNVGbatch* batch = glnvg__addCall(gl, &frag, xform, paint->image, compositeOperation, indexOffset, stencil, shapeCount, single);
+    if (batch != NULL && stencil && xform == NULL) {
+        batch->bounds[0] = bounds[0] - fringe;
+        batch->bounds[1] = bounds[1] - fringe;
+        batch->bounds[2] = bounds[2] + fringe;
+        batch->bounds[3] = bounds[3] + fringe;
+    }
 }
 
 void nvg__renderStroke(void* uptr, NVGpaint* paint, NVGcompositeOperationState compositeOperation, NVGscissor* scissor, float fringe,
                        float strokeWidth, int lineStyle, float lineLength, const float* xform, const NVGpath* paths, int npaths)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
-    GLNVGcall* call = glnvg__allocCall(gl);
-    int i, maxverts, offset;
-
+    const int indexOffset = gl->nindices;
+    int i, nverts = 0;
     bool lineReversed = false;
+    GLNVGfragUniforms frag;
 
-    if (call == NULL) return;
-
-    call->type = GLNVG_STROKE;
-    call->pathOffset = glnvg__allocPaths(gl, npaths);
-    if (call->pathOffset == -1) goto error;
-    call->pathCount = npaths;
-    call->image = paint->image;
-    call->blendFunc = glnvg__blendCompositeOperation(compositeOperation);
-    memcpy(call->xform, xform ? xform : kGLNVGidentityXform, sizeof(call->xform));
-
-    // Allocate vertices for all the paths.
-    maxverts = glnvg__maxVertCount(paths, npaths);
-    offset = glnvg__allocVerts(gl, maxverts);
-    if (offset == -1) goto error;
+    for (i = 0; i < npaths; i++)
+        nverts += paths[i].nstroke;
+    if (!glnvg__alloc(gl, nverts, nverts * 3)) return;
 
     for (i = 0; i < npaths; i++) {
-        GLNVGpath* copy = &gl->paths[call->pathOffset + i];
-        const NVGpath* path = &paths[i];
-        memset(copy, 0, sizeof(GLNVGpath));
-        if (path->nstroke) {
-            lineReversed = path->reversed;
-            copy->strokeOffset = offset;
-            copy->strokeCount = path->nstroke;
-            memcpy(&gl->verts[offset], path->stroke, sizeof(NVGvertex) * path->nstroke);
-            offset += path->nstroke;
-        }
+        if (paths[i].nstroke) lineReversed = paths[i].reversed;
+        glnvg__addStrip(gl, paths[i].stroke, paths[i].nstroke);
     }
 
-    // Fill shader
-    call->uniformOffset = glnvg__allocFragUniforms(gl, 1);
-    if (call->uniformOffset == -1) goto error;
-    glnvg__convertPaint(gl, nvg__fragUniformPtr(gl, call->uniformOffset), paint, scissor, strokeWidth, fringe, lineLength, lineStyle, lineReversed);
-
-    return;
-
-error:
-    // We get here if call alloc was ok, but something else is not.
-    // Roll back the last call to prevent drawing it.
-    if (gl->ncalls > 0) gl->ncalls--;
+    glnvg__convertPaint(gl, &frag, paint, scissor, strokeWidth, fringe, lineLength, lineStyle, lineReversed);
+    glnvg__addCall(gl, &frag, xform, paint->image, compositeOperation, indexOffset, 0, 0, false);
 }
 
 void nvg__renderTriangles(void* uptr, NVGpaint* paint, NVGcompositeOperationState compositeOperation, NVGscissor* scissor,
                           const NVGvertex* verts, int nverts, float fringe, int text)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
-    GLNVGcall* call = glnvg__allocCall(gl);
-    GLNVGfragUniforms* frag;
+    const int indexOffset = gl->nindices;
+    GLNVGfragUniforms frag;
 
-    if (call == NULL) return;
+    if (!glnvg__alloc(gl, nverts, nverts)) return;
 
-    call->type = GLNVG_TRIANGLES;
-    call->image = paint->image;
-    call->blendFunc = glnvg__blendCompositeOperation(compositeOperation);
-    memcpy(call->xform, kGLNVGidentityXform, sizeof(call->xform));
+    const uint32_t first = glnvg__addVerts(gl, verts, nverts);
+    for (int i = 0; i < nverts; i++)
+        gl->indices[gl->nindices++] = first + i;
 
-    // Allocate vertices for all the paths.
-    call->triangleOffset = glnvg__allocVerts(gl, nverts);
-    if (call->triangleOffset == -1) goto error;
-    call->triangleCount = nverts;
+    glnvg__convertPaint(gl, &frag, paint, scissor, 1.0f, fringe, -1.0f, 0.0f, 0);
+    if (text) frag.type = PAINT_TYPE_TEXT;
 
-    memcpy(&gl->verts[call->triangleOffset], verts, sizeof(NVGvertex) * nverts);
-
-    // Fill shader
-    call->uniformOffset = glnvg__allocFragUniforms(gl, 1);
-    if (call->uniformOffset == -1) goto error;
-    frag = nvg__fragUniformPtr(gl, call->uniformOffset);
-    glnvg__convertPaint(gl, frag, paint, scissor, 1.0f, fringe, -1.0f, 0.0f, 0);
-    if(text) {
-        frag->type = PAINT_TYPE_TEXT;
-    }
-
-    return;
-
-error:
-    // We get here if call alloc was ok, but something else is not.
-    // Roll back the last call to prevent drawing it.
-    if (gl->ncalls > 0) gl->ncalls--;
+    // The diagonal of a quad
+    const float width = nverts == 6 ? verts[1].x - verts[0].x : 0.0f, height = nverts == 6 ? verts[1].y - verts[0].y : 0.0f;
+    glnvg__addCall(gl, &frag, NULL, paint->image, compositeOperation, indexOffset, 0, 0, fabsf(width * height) > kGLNVGsingleFillArea);
 }
 
 void nvg__renderDelete(void* uptr)
@@ -1793,6 +1680,7 @@ void nvg__renderDelete(void* uptr)
     if (gl == NULL) return;
 
     glnvg__deleteShader(&gl->shader);
+    glnvg__deleteShader(&gl->singleShader);
 
     if (gl->fragBuf != 0)
         glDeleteBuffers(1, &gl->fragBuf);
@@ -1803,16 +1691,23 @@ void nvg__renderDelete(void* uptr)
     if (gl->vertBuf != 0)
         glDeleteBuffers(1, &gl->vertBuf);
 
+    if (gl->vertCallBuf != 0)
+        glDeleteBuffers(1, &gl->vertCallBuf);
+
+    if (gl->indexBuf != 0)
+        glDeleteBuffers(1, &gl->indexBuf);
+
     for (i = 0; i < gl->ntextures; i++) {
         if (gl->textures[i].tex != 0 && (gl->textures[i].flags & NVG_IMAGE_NODELETE) == 0)
             glDeleteTextures(1, &gl->textures[i].tex);
     }
     free(gl->textures);
 
-    free(gl->paths);
+    free(gl->batches);
+    free(gl->indices);
     free(gl->verts);
+    free(gl->vertCalls);
     free(gl->uniforms);
-    free(gl->calls);
 
     free(gl);
 }
@@ -1840,6 +1735,8 @@ NVGcontext* nvgCreateContext(int flags)
     // If the context is recreated, force opengl to re-upload the full UBO & VBO
     gl->current_uniform_size = -1;
     gl->current_vert_array_size = -1;
+    gl->current_vert_call_size = -1;
+    gl->current_index_size = -1;
 
     ctx = nvgCreateInternal((void*)gl);
     if (ctx == NULL) goto error;

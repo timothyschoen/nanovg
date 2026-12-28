@@ -32,6 +32,12 @@
 #define NANOVG_METAL_IMPLEMENTATION 1
 
 #include "nanovg_mtl.h"
+
+// Compiles the shaders when creating a context instead of loading them from mnvg_bitcode.
+// Needed as long as the bitcode is older than nanovg_mtl_shaders.metal, see tools/metallib
+#ifndef MNVG_COMPILE_SHADERS
+#define MNVG_COMPILE_SHADERS 1
+#endif
 #import <Metal/Metal.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
@@ -56,6 +62,9 @@
 #else
 #  define MNVG_INVALID_TARGET
 #endif
+#if MNVG_COMPILE_SHADERS
+#  include "mnvg_bitcode/source.h"
+#endif
 
 // ObjC class names are shared by the whole process. Define MNVG_CLASS_SUFFIX when another
 // binary in the same process may also contain this file, so the classes don't clash.
@@ -72,25 +81,11 @@
 typedef enum MNVGvertexInputIndex {
     MNVG_VERTEX_INPUT_INDEX_VERTICES = 0,
     MNVG_VERTEX_INPUT_INDEX_VIEW_SIZE = 1,
-    MNVG_VERTEX_INPUT_INDEX_XFORM = 2,
+    MNVG_VERTEX_INPUT_INDEX_CALLS = 2,
+    MNVG_VERTEX_INPUT_INDEX_VERTEX_CALLS = 3,
 } MNVGvertexInputIndex;
 
-// Mirrors `VertexTransform` in nanovg_mtl_shaders.metal.
-struct MNVGvertexTransform {
-    vector_float4 row01;   // a, b, c, d
-    vector_float4 offset;  // e, f, unused, unused
-};
-typedef struct MNVGvertexTransform MNVGvertexTransform;
-
 static const float kMNVGidentityXform[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-
-enum MNVGcallType {
-    MNVG_NONE = 0,
-    MNVG_FILL,
-    MNVG_CONVEXFILL,
-    MNVG_STROKE,
-    MNVG_TRIANGLES,
-};
 
 const MTLBlendFactor MNVGBlendFactors[12] = {
     0,
@@ -115,25 +110,21 @@ struct MNVGblend {
 };
 typedef struct MNVGblend MNVGblend;
 
-struct MNVGcall {
-    int type;
+// One or more consecutive fills, strokes or triangles that can be drawn at once. Its indices are
+// contiguous; for a stencil fill they are the shapes, then the fringes, then a quad covering both.
+struct MNVGbatch {
+    bool stencil;
+    int single; // index of the uniforms if this is a single big fill, or -1
     int image;
-    int pathOffset;
-    int pathCount;
-    int triangleOffset;
-    int triangleCount;
     int indexOffset;
     int indexCount;
-    int strokeOffset;
-    int strokeCount;
-    int uniformOffset;
-    // 2x3 matrix the vertex shader applies to this call's vertices; identity for
-    // everything except a cached path replayed at a transform it was not saved at.
-    float xform[6];
+    int shapeCount;
+    float bounds[4]; // only for stencil fills, empty if unknown
     MNVGblend blendFunc;
 };
-typedef struct MNVGcall MNVGcall;
+typedef struct MNVGbatch MNVGbatch;
 
+// Mirrors `Uniforms` in nanovg_mtl_shaders.metal
 struct MNVGfragUniforms {
     int type;
     int innerCol;
@@ -150,6 +141,9 @@ struct MNVGfragUniforms {
     float offset;
     float lineLength;
     int stateData;
+    // 2x3 matrix the vertex shader applies to this call's vertices; identity for
+    // everything except a cached path replayed at a transform it was not saved at.
+    float xform[6];
 };
 
 typedef struct MNVGfragUniforms MNVGfragUniforms;
@@ -157,13 +151,14 @@ typedef struct MNVGfragUniforms MNVGfragUniforms;
 
 struct MNVGrenderData {
     atomic_int image;
-    MNVGcall* calls;
-    atomic_int ccalls;
-    atomic_int ncalls;
+    MNVGbatch* batches;
+    atomic_int cbatches;
+    atomic_int nbatches;
     uint32_t* indexes;
     atomic_int cindexes;
     atomic_int nindexes;
     struct NVGvertex* verts;
+    uint32_t* vertCalls; // for every vertex, the index of its uniforms
     atomic_int cverts;
     atomic_int nverts;
     unsigned char* uniforms;
@@ -192,6 +187,7 @@ __attribute__((objc_direct_members))
 @property (nonatomic, strong) id<MTLTexture> stencilTexture;
 @property (nonatomic, strong) id<MTLBuffer> indexBuffer;
 @property (nonatomic, strong) id<MTLBuffer> vertBuffer;
+@property (nonatomic, strong) id<MTLBuffer> vertCallBuffer;
 @property (nonatomic, strong) id<MTLBuffer> uniformBuffer;
 @property (nonatomic, assign) atomic_int isBusy;
 @property (nonatomic, assign) MNVGrenderData* renderData;
@@ -213,7 +209,6 @@ __attribute__((objc_direct_members))
 @property (nonatomic, assign) BOOL captureNextGPUTime;
 @property (nonatomic, assign) BOOL gpuTimeReady;
 @property (nonatomic, assign) double lastGPUTimeMs;
-@property (nonatomic, assign) int lastUniformOffset;
 @property (nonatomic, assign) int lastBoundTexture;
 @property (nonatomic, weak)   id<MTLTexture> lastColorTexture;
 // Textures
@@ -243,9 +238,11 @@ fillAntiAliasStencilState;
 strokeAntiAliasStencilState;
 @property (nonatomic, strong) id<MTLDepthStencilState> strokeClearStencilState;
 @property (nonatomic, strong) id<MTLFunction> fragmentFunction;
+@property (nonatomic, strong) id<MTLFunction> singleFragmentFunction;
 @property (nonatomic, strong) id<MTLFunction> vertexFunction;
 @property MTLPixelFormat piplelinePixelFormat;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipelineState;
+@property (nonatomic, strong) id<MTLRenderPipelineState> singlePipelineState;
 @property (nonatomic, strong) id<MTLRenderPipelineState>
 stencilOnlyPipelineState;
 @property (nonatomic, strong) id<MTLSamplerState> pseudoSampler;
@@ -253,10 +250,6 @@ stencilOnlyPipelineState;
 @property (nonatomic, strong) MTLVertexDescriptor* vertexDescriptor;
 
 - (MNVGtexture*)allocTexture;
-
-- (void)convexFill:(MNVGcall*)call;
-
--(void)fill:(MNVGcall*)call;
 
 - (MNVGtexture*)findTexture:(int)id;
 
@@ -333,8 +326,6 @@ stencilOnlyPipelineState;
                          height:(float)height
                devicePixelRatio:(float)devicePixelRatio;
 
-- (void)stroke:(MNVGcall*)call;
-
 - (void)updateRenderPipelineStatesForBlend:(MNVGblend*)blend
                                pixelFormat:(MTLPixelFormat)pixelFormat;
 
@@ -345,7 +336,11 @@ stencilOnlyPipelineState;
 // drawable between bind and flush. Match OpenGL's per-thread binding semantics.
 static _Thread_local NVGframebuffer* s_framebuffer = NULL;
 
-const MTLResourceOptions kMetalBufferOptions = (MTLResourceCPUCacheModeWriteCombined | MTLResourceStorageModeShared);
+// Not write-combined: that's a lot slower for all the small writes that make up a frame
+const MTLResourceOptions kMetalBufferOptions = MTLResourceStorageModeShared;
+
+// A fill that covers more than this many points gets its own draw, see `fragmentShaderSingle`
+static const float kSingleFillArea = 150.0f * 150.0f;
 
 #if TARGET_OS_SIMULATOR
 const MTLPixelFormat kStencilFormat = MTLPixelFormatDepth32Float_Stencil8;
@@ -379,28 +374,6 @@ static int nvg__packStateDataUniform(PackType packType, int value) {
 }
 
 static int nvg__maxi(int a, int b) { return a > b ? a : b; }
-
-static int nvg__maxVertCount(const NVGpath* paths, int npaths,
-                             int* indexCount, int* strokeCount) {
-    int count = 0;
-    if (indexCount != NULL) *indexCount = 0;
-    if (strokeCount != NULL) *strokeCount = 0;
-    NVGpath* path = (NVGpath*)&paths[0];
-    for (int i = npaths; i--; ++path) {
-        const int nfill = path->nfill;
-        if (nfill > 2) {
-            count += nfill;
-            if (indexCount != NULL)
-                *indexCount += (nfill - 2) * 3;
-        }
-        if (path->nstroke > 0) {
-            const int nstroke = path->nstroke + 2;
-            count += nstroke;
-            if (strokeCount != NULL) *strokeCount += nstroke;
-        }
-    }
-    return count;
-}
 
 void nvg__renderCancel(void* uptr) {
     MNVGcontext* mtl = (__bridge MNVGcontext*)uptr;
@@ -616,12 +589,7 @@ NVGcontext* nvgCreateMTL(void* metalLayer, int flags) {
     MNVGcontext* mtl = [MNVGcontext new];
     
     mtl.flags = flags;
-#if __aarch64__ && !TARGET_OS_SIMULATOR
     mtl.fragSize = sizeof(MNVGfragUniforms);
-#else
-    mtl.fragSize = 256;
-#endif
-    mtl.lastUniformOffset = 0;
     mtl.lastBoundTexture = -1;
     mtl.indexSize = 4;  // MTLIndexTypeUInt32
     mtl.metalLayer = (__bridge CAMetalLayer*)metalLayer;
@@ -790,25 +758,18 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
 @implementation MNVGbuffers
 @end
 
-@implementation MNVGcontext {
-    // Last vertex transform uploaded to the current encoder; see -setVertexTransform:.
-    float _lastVertexXform[6];
-}
+@implementation MNVGcontext
 
-- (MNVGcall*)allocCall {
-    MNVGcall* ret = NULL;
+- (MNVGbatch*)allocBatch {
     MNVGrenderData* renderData = _renderData;
-    if (renderData->ncalls + 1 > renderData->ccalls) {
-        MNVGcall* calls;
-        int ccalls = nvg__maxi(renderData->ncalls + 1, 128) + renderData->ccalls / 2;
-        calls = (MNVGcall*)realloc(renderData->calls, sizeof(MNVGcall) * ccalls);
-        if (calls == NULL) return NULL;
-        renderData->calls = calls;
-        renderData->ccalls = ccalls;
+    if (renderData->nbatches + 1 > renderData->cbatches) {
+        int cbatches = nvg__maxi(renderData->nbatches + 1, 128) + renderData->cbatches / 2;
+        MNVGbatch* batches = (MNVGbatch*)realloc(renderData->batches, sizeof(MNVGbatch) * cbatches);
+        if (batches == NULL) return NULL;
+        renderData->batches = batches;
+        renderData->cbatches = cbatches;
     }
-    ret = &renderData->calls[renderData->ncalls++];
-    memset(ret, 0, sizeof(MNVGcall));
-    return ret;
+    return &renderData->batches[renderData->nbatches++];
 }
 
 - (int)allocFragUniforms:(int)n {
@@ -828,7 +789,7 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
         renderData->uniforms = uniforms;
         renderData->cuniforms = cuniforms;
     }
-    ret = renderData->nuniforms * _fragSize;
+    ret = renderData->nuniforms;
     renderData->nuniforms += n;
     return ret;
 }
@@ -880,12 +841,19 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
         id<MTLBuffer> buffer = [_metalLayer.device
                                 newBufferWithLength:(sizeof(NVGvertex) * cverts)
                                 options:kMetalBufferOptions];
+        id<MTLBuffer> callBuffer = [_metalLayer.device
+                                    newBufferWithLength:(sizeof(uint32_t) * cverts)
+                                    options:kMetalBufferOptions];
         NVGvertex* verts = [buffer contents];
+        uint32_t* vertCalls = [callBuffer contents];
         if (_buffers.vertBuffer != nil) {
             memcpy(verts, renderData->verts, sizeof(NVGvertex) * renderData->nverts);
+            memcpy(vertCalls, renderData->vertCalls, sizeof(uint32_t) * renderData->nverts);
         }
         _buffers.vertBuffer = buffer;
+        _buffers.vertCallBuffer = callBuffer;
         renderData->verts = verts;
+        renderData->vertCalls = vertCalls;
         renderData->cverts = cverts;
     }
     ret = renderData->nverts;
@@ -1000,64 +968,126 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     return 1;
 }
 
-- (void)convexFill:(MNVGcall*)call {
-    const int kIndexBufferOffset = call->indexOffset * _indexSize;
-    [self setUniforms:call->uniformOffset image:call->image];
-    if (call->indexCount > 0) {
-        [_renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                   indexCount:call->indexCount
-                                    indexType:MTLIndexTypeUInt32
-                                  indexBuffer:_buffers.indexBuffer
-                            indexBufferOffset:kIndexBufferOffset];
-    }
-    
-    // Draw fringes
-    if (call->strokeCount > 0) {
-        [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                           vertexStart:call->strokeOffset
-                           vertexCount:call->strokeCount];
+- (int)addVerts:(const NVGvertex*)verts count:(int)n {
+    const int first = [self allocVerts:n];
+    const uint32_t call = _renderData->nuniforms;
+    memcpy(&_renderData->verts[first], verts, sizeof(NVGvertex) * n);
+    for (int i = 0; i < n; i++)
+        _renderData->vertCalls[first + i] = call;
+    return first;
+}
+
+- (void)addFan:(const NVGvertex*)verts count:(int)n {
+    if (n < 3) return;
+    const uint32_t first = [self addVerts:verts count:n];
+    const int offset = [self allocIndexes:(n - 2) * 3];
+    uint32_t* index = &_renderData->indexes[offset];
+    for (int i = 2; i < n; i++) {
+        *index++ = first;
+        *index++ = first + i - 1;
+        *index++ = first + i;
     }
 }
 
--(void)fill:(MNVGcall*)call {
+- (void)addStrip:(const NVGvertex*)verts count:(int)n {
+    if (n < 3) return;
+    const uint32_t first = [self addVerts:verts count:n];
+    const int offset = [self allocIndexes:(n - 2) * 3];
+    uint32_t* index = &_renderData->indexes[offset];
+    for (int i = 0; i < n - 2; i++) {
+        // Every other triangle is flipped, to keep the same winding
+        *index++ = first + i + (i & 1);
+        *index++ = first + i + 1 - (i & 1);
+        *index++ = first + i + 2;
+    }
+}
+
+// Takes the uniforms that belong to the vertices added since the last call, and draws everything from
+// `indexOffset` on along with the previous batch if possible
+- (MNVGbatch*)addCall:(MNVGfragUniforms*)uniforms
+                xform:(const float*)xform
+                image:(int)image
+   compositeOperation:(NVGcompositeOperationState)compositeOperation
+          indexOffset:(int)indexOffset
+              stencil:(bool)stencil
+           shapeCount:(int)shapeCount
+               single:(bool)single {
+    MNVGrenderData* renderData = _renderData;
+    const MNVGblend blend = [self blendCompositeOperation:compositeOperation];
+    memcpy(uniforms->xform, xform ? xform : kMNVGidentityXform, sizeof(uniforms->xform));
+    const int call = [self allocFragUniforms:1];
+    ((MNVGfragUniforms*)renderData->uniforms)[call] = *uniforms;
+
+    if (renderData->nbatches > 0 && !stencil && !single) {
+        MNVGbatch* last = &renderData->batches[renderData->nbatches - 1];
+        if (!last->stencil && last->single < 0 && memcmp(&last->blendFunc, &blend, sizeof(blend)) == 0
+            && (last->image == image || last->image == 0 || image == 0)) {
+            if (image != 0) last->image = image;
+            last->indexCount = renderData->nindexes - last->indexOffset;
+            return last;
+        }
+    }
+
+    MNVGbatch* batch = [self allocBatch];
+    if (batch != NULL)
+        *batch = (MNVGbatch){ stencil, single ? call : -1, image, indexOffset, renderData->nindexes - indexOffset, shapeCount, { 0 }, blend };
+    return batch;
+}
+
+- (void)drawIndexes:(int)offset count:(int)count {
+    if (count > 0) {
+        [_renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                   indexCount:count
+                                    indexType:MTLIndexTypeUInt32
+                                  indexBuffer:_buffers.indexBuffer
+                            indexBufferOffset:offset * _indexSize];
+    }
+}
+
+// Whether `next` can go through the stencil passes together with fills that cover `area`. Adds it to `area` if so
+static bool nvg__joinStencilFill(float* area, const MNVGbatch* batch, const MNVGbatch* next) {
+    const float* b = next->bounds;
+    const bool disjoint = b[2] < area[0] || b[0] > area[2] || b[3] < area[1] || b[1] > area[3];
+    if (!next->stencil || !disjoint || area[0] >= area[2] || b[0] >= b[2] || next->image != batch->image
+        || memcmp(&next->blendFunc, &batch->blendFunc, sizeof(batch->blendFunc)) != 0)
+        return false;
+
+    area[0] = MIN(area[0], b[0]);
+    area[1] = MIN(area[1], b[1]);
+    area[2] = MAX(area[2], b[2]);
+    area[3] = MAX(area[3], b[3]);
+    return true;
+}
+
+- (void)stencilFills:(const MNVGbatch*)fills count:(int)count {
+    const int kCoverCount = 6;
+
     // Draws shapes.
-    const int kIndexBufferOffset = call->indexOffset * _indexSize;
     [_renderEncoder setCullMode:MTLCullModeNone];
     [_renderEncoder setDepthStencilState:_fillShapeStencilState];
     [_renderEncoder setRenderPipelineState:_stencilOnlyPipelineState];
-    if (call->indexCount > 0) {
-        [_renderEncoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                   indexCount:call->indexCount
-                                    indexType:MTLIndexTypeUInt32
-                                  indexBuffer:_buffers.indexBuffer
-                            indexBufferOffset:kIndexBufferOffset];
-    }
-    
+    for (int i = 0; i < count; i++)
+        [self drawIndexes:fills[i].indexOffset count:fills[i].shapeCount];
+
     // Restores states.
     [_renderEncoder setCullMode:MTLCullModeBack];
     [_renderEncoder setRenderPipelineState:_pipelineState];
-    
+
     // Draws anti-aliased fragments.
-    [self setUniforms:call->uniformOffset image:call->image];
-    if (call->strokeCount > 0) { // anti-aliasing
-        [_renderEncoder setDepthStencilState:_fillAntiAliasStencilState];
-        [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                           vertexStart:call->strokeOffset
-                           vertexCount:call->strokeCount];
-    }
-    
+    [_renderEncoder setDepthStencilState:_fillAntiAliasStencilState];
+    for (int i = 0; i < count; i++)
+        [self drawIndexes:fills[i].indexOffset + fills[i].shapeCount count:fills[i].indexCount - fills[i].shapeCount - kCoverCount];
+
     // Draws fill.
     [_renderEncoder setDepthStencilState:_fillStencilState];
-    [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                       vertexStart:call->triangleOffset
-                       vertexCount:call->triangleCount];
+    for (int i = 0; i < count; i++)
+        [self drawIndexes:fills[i].indexOffset + fills[i].indexCount - kCoverCount count:kCoverCount];
 
     // The fill pass discards fragments outside the scissor, so clear the stencil it left there
     [_renderEncoder setDepthStencilState:_strokeClearStencilState];
     [_renderEncoder setRenderPipelineState:_stencilOnlyPipelineState];
-    [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                       vertexStart:call->triangleOffset
-                       vertexCount:call->triangleCount];
+    for (int i = 0; i < count; i++)
+        [self drawIndexes:fills[i].indexOffset + fills[i].indexCount - kCoverCount count:kCoverCount];
     [_renderEncoder setRenderPipelineState:_pipelineState];
     [_renderEncoder setDepthStencilState:_defaultStencilState];
 }
@@ -1065,10 +1095,6 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
 - (MNVGtexture* __unsafe_unretained)findTexture:(int)id {
     if (id <= 0) return nil;
     return _textures[id - 1];
-}
-
-- (MNVGfragUniforms*)fragUniformAtIndex:(int)index {
-    return (MNVGfragUniforms*)&_renderData->uniforms[index];
 }
 
 - (void)renderCancel {
@@ -1080,7 +1106,7 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
         renderData->image = 0;
         renderData->nindexes = 0;
         renderData->nverts = 0;
-        renderData->ncalls = 0;
+        renderData->nbatches = 0;
         renderData->nuniforms = 0;
     }
 
@@ -1126,15 +1152,13 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     
     [encoder setFragmentBuffer:_buffers.uniformBuffer offset:0 atIndex:0];
     
-    // setVertexBytes state is per-encoder, so seed both the encoder and the cache that
-    // -setVertexTransform: compares against.
-    MNVGvertexTransform identity;
-    identity.row01 = (vector_float4){ 1.0f, 0.0f, 0.0f, 1.0f };
-    identity.offset = (vector_float4){ 0.0f, 0.0f, 0.0f, 0.0f };
-    [encoder setVertexBytes:&identity
-                     length:sizeof(identity)
-                    atIndex:MNVG_VERTEX_INPUT_INDEX_XFORM];
-    memcpy(_lastVertexXform, kMNVGidentityXform, sizeof(_lastVertexXform));
+    [encoder setVertexBuffer:_buffers.uniformBuffer
+                      offset:0
+                     atIndex:MNVG_VERTEX_INPUT_INDEX_CALLS];
+    
+    [encoder setVertexBuffer:_buffers.vertCallBuffer
+                      offset:0
+                     atIndex:MNVG_VERTEX_INPUT_INDEX_VERTEX_CALLS];
     
     return encoder;
 }
@@ -1153,6 +1177,12 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     return 0;
 #endif
     
+#if MNVG_COMPILE_SHADERS
+    NSString* source = [[NSString alloc] initWithBytes:nanovg_mtl_shaders_metal
+                                                length:nanovg_mtl_shaders_metal_len
+                                              encoding:NSUTF8StringEncoding];
+    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+#else
     unsigned char* metal_library_bitcode;
     unsigned int metal_library_bitcode_len;
 #if TARGET_OS_SIMULATOR
@@ -1182,6 +1212,7 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
                                                 NULL,
                                                 DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+#endif
     
     [self checkError:error withMessage:"init library"];
     if (library == nil) {
@@ -1190,6 +1221,7 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     
     _vertexFunction = [library newFunctionWithName:@"vertexShader"];
     _fragmentFunction = [library newFunctionWithName:@"fragmentShaderAA"];
+    _singleFragmentFunction = [library newFunctionWithName:@"fragmentShaderSingle"];
     
     _commandQueue = [device newCommandQueue];
     
@@ -1228,8 +1260,14 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     _vertexDescriptor.attributes[1].bufferIndex = 0;
     _vertexDescriptor.attributes[1].offset = offsetof(NVGvertex, u);
     
+    _vertexDescriptor.attributes[2].format = MTLVertexFormatUInt;
+    _vertexDescriptor.attributes[2].bufferIndex = MNVG_VERTEX_INPUT_INDEX_VERTEX_CALLS;
+    _vertexDescriptor.attributes[2].offset = 0;
+    
     _vertexDescriptor.layouts[0].stride = sizeof(NVGvertex);
     _vertexDescriptor.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    _vertexDescriptor.layouts[MNVG_VERTEX_INPUT_INDEX_VERTEX_CALLS].stride = sizeof(uint32_t);
+    _vertexDescriptor.layouts[MNVG_VERTEX_INPUT_INDEX_VERTEX_CALLS].stepFunction = MTLVertexStepFunctionPerVertex;
     
     // Initialzes textures.
     _textureId = 0;
@@ -1477,8 +1515,9 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
         buffers.stencilTexture = nil;
         buffers.indexBuffer = nil;
         buffers.vertBuffer = nil;
+        buffers.vertCallBuffer = nil;
         buffers.uniformBuffer = nil;
-        free(buffers.renderData->calls);
+        free(buffers.renderData->batches);
     }
     
     for (MNVGtexture* texture in _textures) {
@@ -1498,8 +1537,10 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
     _strokeAntiAliasStencilState = nil;
     _strokeClearStencilState = nil;
     _fragmentFunction = nil;
+    _singleFragmentFunction = nil;
     _vertexFunction = nil;
     _pipelineState = nil;
+    _singlePipelineState = nil;
     _stencilOnlyPipelineState = nil;
     _pseudoTexture = nil;
     _vertexDescriptor = nil;
@@ -1531,78 +1572,26 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
                       xform:(const float*)xform
                       paths:(const NVGpath*)paths
                      npaths:(int)npaths {
-    MNVGcall* call = [self allocCall];
-    if (call == NULL) return;
-    
-    NVGvertex* quad;
-    MNVGrenderData* renderData = _renderData;
+    const bool stencil = npaths != 1 || !paths[0].convex;
+    const bool single = !stencil && (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) > kSingleFillArea;
+    const int indexOffset = _renderData->nindexes;
+    for (int i = 0; i < npaths; i++)
+        [self addFan:paths[i].fill count:paths[i].nfill];
+    const int shapeCount = _renderData->nindexes - indexOffset;
+    for (int i = 0; i < npaths; i++)
+        [self addStrip:paths[i].stroke count:paths[i].nstroke];
 
-    call->type = MNVG_FILL;
-    call->triangleCount = 4;
-    call->image = paint->image;
-    call->blendFunc = [self blendCompositeOperation:compositeOperation];
-    memcpy(call->xform, xform ? xform : kMNVGidentityXform, sizeof(call->xform));
-    
-    if (npaths == 1 && paths[0].convex) {
-        call->type = MNVG_CONVEXFILL;
-        call->triangleCount = 0;  // Bounding box fill quad not needed for convex fill
-    }
-    
-    // Allocate vertices for all the paths.
-    int indexCount, strokeCount = 0;
-    int maxverts = nvg__maxVertCount(paths, npaths, &indexCount, &strokeCount)
-    + call->triangleCount;
-    int vertOffset = [self allocVerts:maxverts];
-    if (vertOffset == -1) goto error;
-    
-    int indexOffset = [self allocIndexes:indexCount];
-    if (indexOffset == -1) goto error;
-    call->indexOffset = indexOffset;
-    call->indexCount = indexCount;
-    uint32_t* index = &renderData->indexes[indexOffset];
-    
-    int strokeVertOffset = vertOffset + (maxverts - strokeCount);
-    call->strokeOffset = strokeVertOffset + 1;
-    call->strokeCount = strokeCount - 2;
-    NVGvertex* strokeVert = renderData->verts + strokeVertOffset;
-    
-    NVGpath* path = (NVGpath*)&paths[0];
-    for (int i = npaths; i--; ++path) {
-        if (path->nfill > 2) {
-            memcpy(&renderData->verts[vertOffset], path->fill,
-                   sizeof(NVGvertex) * path->nfill);
-            
-            int hubVertOffset = vertOffset++;
-            for (int j = 2; j < path->nfill; j++) {
-                *index++ = hubVertOffset;
-                *index++ = vertOffset++;
-                *index++ = vertOffset;
-            }
-            vertOffset++;
-        }
-        if (path->nstroke > 0) {
-            *(strokeVert++) = *path->stroke;
-            memcpy(strokeVert, path->stroke, sizeof(NVGvertex) * path->nstroke);
-            strokeVert += path->nstroke;
-            *(strokeVert++) = path->stroke[path->nstroke - 1];
-        }
-    }
-    
-    // Setup uniforms for draw calls
-    if (call->type == MNVG_FILL) {
-        // Quad
-        call->triangleOffset = vertOffset;
-        quad = &renderData->verts[call->triangleOffset];
+    if (stencil) {
+        NVGvertex quad[4];
         nvg__vset(&quad[0], bounds[2], bounds[3], 0.5f, 1.0f);
         nvg__vset(&quad[1], bounds[2], bounds[1], 0.5f, 1.0f);
         nvg__vset(&quad[2], bounds[0], bounds[3], 0.5f, 1.0f);
         nvg__vset(&quad[3], bounds[0], bounds[1], 0.5f, 1.0f);
+        [self addStrip:quad count:4];
     }
-    
-    // Fill shader
-    call->uniformOffset = [self allocFragUniforms:1];
-    if (call->uniformOffset == -1) goto error;
-    [self convertPaintForFrag:[self fragUniformAtIndex:call->uniformOffset]
+
+    MNVGfragUniforms frag;
+    [self convertPaintForFrag:&frag
                         paint:paint
                       scissor:scissor
                         width:fringe
@@ -1610,12 +1599,20 @@ int mnvgGetGPUTimerResult(NVGcontext* ctx, double* gpuTimeMs) {
                     lineStyle:NVG_LINE_SOLID
                    lineLength:0.0f
                  lineReversed:0];
-    return;
-    
-error:
-    // We get here if call alloc was ok, but something else is not.
-    // Roll back the last call to prevent drawing it.
-    if (renderData->ncalls > 0) renderData->ncalls--;
+    MNVGbatch* batch = [self addCall:&frag
+                               xform:xform
+                               image:paint->image
+                  compositeOperation:compositeOperation
+                         indexOffset:indexOffset
+                             stencil:stencil
+                          shapeCount:shapeCount
+                              single:single];
+    if (batch != NULL && stencil && xform == NULL) {
+        batch->bounds[0] = bounds[0] - fringe;
+        batch->bounds[1] = bounds[1] - fringe;
+        batch->bounds[2] = bounds[2] + fringe;
+        batch->bounds[3] = bounds[3] + fringe;
+    }
 }
 
 - (void)renderFlush:(MTLScissorRect)scissorRect {
@@ -1653,7 +1650,7 @@ error:
             renderData->image = 0;
             renderData->nindexes = 0;
             renderData->nverts = 0;
-            renderData->ncalls = 0;
+            renderData->nbatches = 0;
             renderData->nuniforms = 0;
             [weakBuffers setIsBusy:NO];
             [weakBuffers setCommandBuffer:nil];
@@ -1705,81 +1702,29 @@ error:
                                  pixelFormat:colorTexture.pixelFormat];
     if(_pipelineState != nil) [_renderEncoder setRenderPipelineState:_pipelineState];
     if (_renderEncoder == nil) return;
-    _lastUniformOffset = 0;
-    
-    
-    MNVGcall* call = renderData->calls;
-    for (int i = 0; i < renderData->ncalls;)
-    {
-        MNVGblend* blend = &call->blendFunc;
 
-        [self updateRenderPipelineStatesForBlend:blend
+    for (int i = 0; i < renderData->nbatches; i++) {
+        MNVGbatch* batch = &renderData->batches[i];
+
+        [self updateRenderPipelineStatesForBlend:&batch->blendFunc
                                      pixelFormat:colorTexture.pixelFormat];
+        [self bindImage:batch->image];
 
-        // Must precede every draw of this call, including the stencil-only pass in
-        // -fill:, which runs before -setUniforms:.
-        [self setVertexTransform:call->xform];
-
-        if (call->type == MNVG_TRIANGLES)
-        {
-            int vertexStart = call->triangleOffset;
-            int vertexCount = call->triangleCount;
-
-            MNVGcall* next = call + 1;
-            int numCalls = 1;
-
-            while (i + numCalls < renderData->ncalls)
-            {
-                if (next->type != MNVG_TRIANGLES)
-                    break;
-
-                // Must use the same texture.
-                if (next->image != call->image)
-                    break;
-
-                // Must use the same shader uniforms.
-                if (next->uniformOffset != call->uniformOffset)
-                    break;
-
-                // Must use the same vertex transform.
-                if (memcmp(next->xform, call->xform, sizeof(call->xform)) != 0)
-                    break;
-
-                // Must use the same blending.
-                if (memcmp(&next->blendFunc,
-                           &call->blendFunc,
-                           sizeof(MNVGblend)) != 0)
-                    break;
-
-                // Geometry must immediately follow the previous geometry.
-                if (next->triangleOffset != vertexStart + vertexCount)
-                    break;
-
-                vertexCount += next->triangleCount;
-
-                ++next;
-                ++numCalls;
-            }
-
-            [self setUniforms:call->uniformOffset image:call->image];
-
-            [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangle
-                               vertexStart:vertexStart
-                               vertexCount:vertexCount];
-
-            call += numCalls;
-            i += numCalls;
-            continue;
-        }
-        if (call->type == MNVG_FILL)
-            [self fill:call];
-        else if (call->type == MNVG_CONVEXFILL)
-            [self convexFill:call];
-        else if (call->type == MNVG_STROKE)
-            [self stroke:call];
-
-        ++call;
-        ++i;
+        if (batch->stencil) {
+            float area[4];
+            memcpy(area, batch->bounds, sizeof(area));
+            while (i + 1 < renderData->nbatches && nvg__joinStencilFill(area, batch, &renderData->batches[i + 1]))
+                i++;
+            [self stencilFills:batch count:(int)(&renderData->batches[i] - batch) + 1];
+        } else if (batch->single >= 0) {
+            [_renderEncoder setRenderPipelineState:_singlePipelineState];
+            [_renderEncoder setFragmentBytes:&((MNVGfragUniforms*)renderData->uniforms)[batch->single]
+                                      length:sizeof(MNVGfragUniforms)
+                                     atIndex:1];
+            [self drawIndexes:batch->indexOffset count:batch->indexCount];
+            [_renderEncoder setRenderPipelineState:_pipelineState];
+        } else
+            [self drawIndexes:batch->indexOffset count:batch->indexCount];
     }
 
     [_renderEncoder endEncoding];
@@ -1896,44 +1841,15 @@ error:
                         paths:(const NVGpath*)paths
                        npaths:(int)npaths
 {
-    MNVGcall* call = [self allocCall];
-    
-    if (call == NULL) return;
-    
-    MNVGrenderData* renderData = _renderData;
-    call->type = MNVG_STROKE;
-    call->image = paint->image;
-    call->blendFunc = [self blendCompositeOperation:compositeOperation];
-    memcpy(call->xform, xform ? xform : kMNVGidentityXform, sizeof(call->xform));
-    
-    // Allocate vertices for all the paths.
-    int strokeCount = 0;
-    int maxverts = nvg__maxVertCount(paths, npaths, NULL, &strokeCount);
-    int offset = [self allocVerts:maxverts];
-    if (offset == -1) goto error;
-    
-    call->strokeOffset = offset + 1;
-    call->strokeCount = strokeCount - 2;
-    NVGvertex* strokeVert = renderData->verts + offset;
-    
-    NVGpath* path = (NVGpath*)&paths[0];
+    const int indexOffset = _renderData->nindexes;
     int lineReversed = 0;
-    for (int i = npaths; i--; ++path) {
-        if (path->nstroke > 0) {
-            lineReversed = path->reversed;
-            memcpy(strokeVert, path->stroke, sizeof(NVGvertex));
-            ++strokeVert;
-            memcpy(strokeVert, path->stroke, sizeof(NVGvertex) * path->nstroke);
-            strokeVert += path->nstroke;
-            memcpy(strokeVert, path->stroke + path->nstroke - 1, sizeof(NVGvertex));
-            ++strokeVert;
-        }
+    for (int i = 0; i < npaths; i++) {
+        if (paths[i].nstroke > 0) lineReversed = paths[i].reversed;
+        [self addStrip:paths[i].stroke count:paths[i].nstroke];
     }
-    
-    // Fill shader
-    call->uniformOffset = [self allocFragUniforms:1];
-    if (call->uniformOffset == -1) goto error;
-    [self convertPaintForFrag:[self fragUniformAtIndex:call->uniformOffset]
+
+    MNVGfragUniforms frag;
+    [self convertPaintForFrag:&frag
                         paint:paint
                       scissor:scissor
                         width:strokeWidth
@@ -1941,13 +1857,14 @@ error:
                     lineStyle:lineStyle
                    lineLength:lineLength
                  lineReversed:lineReversed];
-    
-    return;
-    
-error:
-    // We get here if call alloc was ok, but something else is not.
-    // Roll back the last call to prevent drawing it.
-    if (renderData->ncalls > 0) renderData->ncalls--;
+    [self addCall:&frag
+                 xform:xform
+                 image:paint->image
+    compositeOperation:compositeOperation
+           indexOffset:indexOffset
+               stencil:false
+            shapeCount:0
+                single:false];
 }
 
 - (void)renderTrianglesWithPaint:(NVGpaint*) paint
@@ -1957,30 +1874,13 @@ error:
                           nverts:(int)nverts
                           fringe:(float)fringe
                             text:(int)text {
-    MNVGcall* call = [self allocCall];
-    MNVGfragUniforms* frag;
-    
-    if (call == NULL) return;
+    const uint32_t first = [self addVerts:verts count:nverts];
+    const int indexOffset = [self allocIndexes:nverts];
+    for (int i = 0; i < nverts; i++)
+        _renderData->indexes[indexOffset + i] = first + i;
 
-    MNVGrenderData* renderData = _renderData;
-    call->type = MNVG_TRIANGLES;
-    memcpy(call->xform, kMNVGidentityXform, sizeof(call->xform));
-    call->image = paint->image;
-    call->blendFunc = [self blendCompositeOperation:compositeOperation];
-    
-    // Allocate vertices for all the paths.
-    call->triangleOffset = [self allocVerts:nverts];
-    if (call->triangleOffset == -1) goto error;
-    call->triangleCount = nverts;
-    
-    memcpy(&renderData->verts[call->triangleOffset], verts,
-           sizeof(NVGvertex) * nverts);
-    
-    // Fill shader
-    call->uniformOffset = [self allocFragUniforms:1];
-    if (call->uniformOffset == -1) goto error;
-    frag = [self fragUniformAtIndex:call->uniformOffset];
-    [self convertPaintForFrag:frag
+    MNVGfragUniforms frag;
+    [self convertPaintForFrag:&frag
                         paint:paint
                       scissor:scissor
                         width:1.0f
@@ -1988,17 +1888,18 @@ error:
                     lineStyle:NVG_LINE_SOLID
                    lineLength:0.0f
                  lineReversed:0];
-    
-    if(text) {
-        frag->type = PAINT_TYPE_TEXT;
-    }
-    
-    return;
-    
-error:
-    // We get here if call alloc was ok, but something else is not.
-    // Roll back the last call to prevent drawing it.
-    if (renderData->ncalls > 0) renderData->ncalls--;
+    if (text) frag.type = PAINT_TYPE_TEXT;
+
+    // The diagonal of a quad
+    const float width = nverts == 6 ? verts[1].x - verts[0].x : 0.0f, height = nverts == 6 ? verts[1].y - verts[0].y : 0.0f;
+    [self addCall:&frag
+                 xform:NULL
+                 image:paint->image
+    compositeOperation:compositeOperation
+           indexOffset:indexOffset
+               stencil:false
+            shapeCount:0
+                single:fabsf(width * height) > kSingleFillArea];
 }
 
 - (int)renderUpdateTextureWithImage:(int)image
@@ -2136,45 +2037,13 @@ error:
     viewSize[1] = height;
 }
 
-// Uploads the call's vertex transform. Cached with the last value set, so a run of
-// ordinary (identity) draws costs one memcmp each and never touches the encoder.
-- (void)setVertexTransform:(const float*)xform {
-    if (memcmp(_lastVertexXform, xform, sizeof(_lastVertexXform)) == 0)
-        return;
-    memcpy(_lastVertexXform, xform, sizeof(_lastVertexXform));
-
-    MNVGvertexTransform transform;
-    transform.row01 = (vector_float4){ xform[0], xform[1], xform[2], xform[3] };
-    transform.offset = (vector_float4){ xform[4], xform[5], 0.0f, 0.0f };
-    [_renderEncoder setVertexBytes:&transform
-                            length:sizeof(transform)
-                           atIndex:MNVG_VERTEX_INPUT_INDEX_XFORM];
-}
-
-- (void)setUniforms:(int)uniformOffset image:(int)image {
-    if(_lastUniformOffset != uniformOffset) {
-        [_renderEncoder setFragmentBufferOffset:uniformOffset atIndex:0];
-        _lastUniformOffset = uniformOffset;
-    }
-    
+- (void)bindImage:(int)image {
     if ( _lastBoundTexture != image) {
         MNVGtexture* tex = image ? [self findTexture:image] : nil;
         [_renderEncoder setFragmentTexture:(tex != nil ? tex->tex : _pseudoTexture) atIndex:0];
         [_renderEncoder setFragmentSamplerState:(tex != nil ? tex->sampler : _pseudoSampler) atIndex:0];
         _lastBoundTexture = image;
     }
-}
-
-- (void)stroke:(MNVGcall*)call {
-    if (call->strokeCount <= 0) {
-        return;
-    }
-    
-    // Draws strokes.
-    [self setUniforms:call->uniformOffset image:call->image];
-    [_renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                       vertexStart:call->strokeOffset
-                       vertexCount:call->strokeCount];
 }
 
 - (void)updateRenderPipelineStatesForBlend:(MNVGblend*)blend
@@ -2215,6 +2084,12 @@ error:
                       newRenderPipelineStateWithDescriptor:pipelineStateDescriptor
                       error:&error];
     [self checkError:error withMessage:"init pipeline state"];
+    
+    pipelineStateDescriptor.fragmentFunction = _singleFragmentFunction;
+    _singlePipelineState = [_metalLayer.device
+                            newRenderPipelineStateWithDescriptor:pipelineStateDescriptor
+                            error:&error];
+    [self checkError:error withMessage:"init pipeline single state"];
     
     pipelineStateDescriptor.fragmentFunction = nil;
     colorAttachmentDescriptor.writeMask = MTLColorWriteMaskNone;
