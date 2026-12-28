@@ -1890,8 +1890,8 @@ static bool nvg__joinStencilFill(float* area, const MNVGbatch* batch, const MNVG
                  lineReversed:0];
     if (text) frag.type = PAINT_TYPE_TEXT;
 
-    // The diagonal of a quad
-    const float width = nverts == 6 ? verts[1].x - verts[0].x : 0.0f, height = nverts == 6 ? verts[1].y - verts[0].y : 0.0f;
+    // The first triangle of a quad is half of it, also when it is rotated
+    const float area = nverts == 6 ? fabsf((verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[2].x - verts[0].x) * (verts[1].y - verts[0].y)) : 0.0f;
     [self addCall:&frag
                  xform:NULL
                  image:paint->image
@@ -1899,7 +1899,7 @@ static bool nvg__joinStencilFill(float* area, const MNVGbatch* batch, const MNVG
            indexOffset:indexOffset
                stencil:false
             shapeCount:0
-                single:fabsf(width * height) > kSingleFillArea];
+                single:area > kSingleFillArea];
 }
 
 - (int)renderUpdateTextureWithImage:(int)image

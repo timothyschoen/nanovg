@@ -81,6 +81,12 @@ enum NVGimageFlagsGL {
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <unordered_map>
 #include "nanovg.h"
 
 enum GLNVGuniformLoc {
@@ -145,7 +151,9 @@ struct GLNVGbatch {
     int single; // index of the uniforms within the block if this is a single big fill, or -1
     int image;
     int uniformBlock;
-    int indexOffset;
+    int baseVertex;  // the vertex that index 0 stands for
+    int wide;        // whether its indices have 32 bits instead of 16
+    int indexOffset; // in bytes
     int indexCount;
     int shapeCount;
     float bounds[4]; // only for stencil fills, empty if unknown
@@ -203,9 +211,18 @@ struct GLNVGcontext {
     GLNVGbatch* batches;
     int cbatches;
     int nbatches;
-    uint32_t* indices;
-    int cindices;
-    int nindices;
+    // Everything is drawn as indexed triangle strips, so that calls of any kind fit in one draw. The
+    // highest index ends a strip. Uploading the frame is a large part of drawing it, so indices have 16
+    // bits and count from `baseVertex`, which moves along with the frame. Only a call with too many
+    // vertices for that gets 32 bit indices, see `wide`.
+    unsigned char* indices;
+    int cindexBytes;
+    int nindexBytes;
+    int baseVertex;
+    bool wide;
+    // What the vertex attributes and the strip end are set up for, while flushing
+    int boundBaseVertex;
+    int boundWide;
     struct NVGvertex* verts;
     uint16_t* vertCalls; // for every vertex, the index of its uniforms within the uniform block
     int cverts;
@@ -772,7 +789,7 @@ int nvg__renderCreate(void* uptr)
         // Calculate scissor path with rounded corners
         float scissorMask() {
             float sc2 = sdroundrect(scissorPos, scissorExt, scissorRadius) - 0.04f;
-            float sc3 = fwidth(sc2) * 0.5;
+            float sc3 = max(fwidth(sc2) * 0.5, 1e-6); // no scissor is an all-zero matrix
             return clamp(inverseLerp(sc3, -sc3, sc2), 0.0f, 1.0f);
         }
         float glow(vec2 uv){
@@ -1272,10 +1289,37 @@ void nvg__renderViewport(void* uptr, float width, float height, float devicePixe
     gl->devicePixelRatio = devicePixelRatio;
 }
 
-static void glnvg__drawIndices(int offset, int count)
+#if defined NANOVG_GL3
+#define GLNVG_PRIMITIVE_RESTART GL_PRIMITIVE_RESTART
+#else
+#define GLNVG_PRIMITIVE_RESTART GL_PRIMITIVE_RESTART_FIXED_INDEX
+#endif
+
+// Draws `count` indices of a batch, from its index `first` on
+static void glnvg__drawIndices(GLNVGcontext* gl, const GLNVGbatch* batch, int first, int count)
 {
-    if (count > 0)
-        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, (const GLvoid*)(offset * sizeof(uint32_t)));
+    if (count <= 0) return;
+
+    if (batch->baseVertex != gl->boundBaseVertex) {
+        const size_t base = (size_t)batch->baseVertex;
+        gl->boundBaseVertex = batch->baseVertex;
+        glBindBuffer(GL_ARRAY_BUFFER, gl->vertCallBuf);
+        glVertexAttribIPointer(2, 1, GL_UNSIGNED_SHORT, sizeof(uint16_t), (const GLvoid*)(base * sizeof(uint16_t)));
+        glBindBuffer(GL_ARRAY_BUFFER, gl->vertBuf);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(NVGvertex), (const GLvoid*)(base * sizeof(NVGvertex)));
+        glVertexAttribPointer(1, 4, GL_SHORT, GL_TRUE, sizeof(NVGvertex), (const GLvoid*)(base * sizeof(NVGvertex) + 2 * sizeof(float)));
+    }
+
+#if defined NANOVG_GL3
+    // GLES always takes the highest index of the type
+    if (batch->wide != gl->boundWide) {
+        gl->boundWide = batch->wide;
+        glPrimitiveRestartIndex(batch->wide ? 0xFFFFFFFFu : 0xFFFFu);
+    }
+#endif
+
+    const size_t size = batch->wide ? sizeof(uint32_t) : sizeof(uint16_t);
+    glDrawElements(GL_TRIANGLE_STRIP, count, batch->wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (const GLvoid*)(batch->indexOffset + first * size));
 }
 
 // Whether `next` can go through the stencil passes together with fills that cover `area`. Adds it to `area` if so
@@ -1296,7 +1340,7 @@ static bool glnvg__joinStencilFill(float* area, const GLNVGbatch* batch, const G
 
 static void glnvg__stencilFills(GLNVGcontext* gl, const GLNVGbatch* fills, int count)
 {
-    const int coverCount = 6;
+    const int coverCount = 5; // the corners of the bounds and the end of that strip
     int i;
 
     // Draw shapes
@@ -1309,7 +1353,7 @@ static void glnvg__stencilFills(GLNVGcontext* gl, const GLNVGbatch* fills, int c
     glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP);
     glDisable(GL_CULL_FACE);
     for (i = 0; i < count; i++)
-        glnvg__drawIndices(fills[i].indexOffset, fills[i].shapeCount);
+        glnvg__drawIndices(gl, &fills[i], 0, fills[i].shapeCount);
     glEnable(GL_CULL_FACE);
 
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1318,13 +1362,13 @@ static void glnvg__stencilFills(GLNVGcontext* gl, const GLNVGbatch* fills, int c
     glnvg__stencilFunc(gl, GL_EQUAL, 0x00, 0xff);
     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
     for (i = 0; i < count; i++)
-        glnvg__drawIndices(fills[i].indexOffset + fills[i].shapeCount, fills[i].indexCount - fills[i].shapeCount - coverCount);
+        glnvg__drawIndices(gl, &fills[i], fills[i].shapeCount, fills[i].indexCount - fills[i].shapeCount - coverCount);
 
     // Draw fills
     glnvg__stencilFunc(gl, GL_NOTEQUAL, 0x0, 0xff);
     glStencilOp(GL_ZERO, GL_ZERO, GL_ZERO);
     for (i = 0; i < count; i++)
-        glnvg__drawIndices(fills[i].indexOffset + fills[i].indexCount - coverCount, coverCount);
+        glnvg__drawIndices(gl, &fills[i], fills[i].indexCount - coverCount, coverCount);
 
     glDisable(GL_STENCIL_TEST);
 }
@@ -1332,7 +1376,8 @@ static void glnvg__stencilFills(GLNVGcontext* gl, const GLNVGbatch* fills, int c
 void nvg__renderCancel(void* uptr) {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
     gl->nverts = 0;
-    gl->nindices = 0;
+    gl->nindexBytes = 0;
+    gl->baseVertex = 0;
     gl->nbatches = 0;
     gl->nuniforms = 0;
 }
@@ -1410,21 +1455,21 @@ void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
                       gl->uniforms, gl->nuniforms * sizeof(GLNVGfragUniforms));
 
         glBindVertexArray(gl->vertArr);
-        const int indexSize = gl->nindices * sizeof(uint32_t);
-        glnvg__upload(GL_ELEMENT_ARRAY_BUFFER, gl->indexBuf, &gl->current_index_size, indexSize, gl->indices, indexSize);
+        glnvg__upload(GL_ELEMENT_ARRAY_BUFFER, gl->indexBuf, &gl->current_index_size, gl->nindexBytes, gl->indices, gl->nindexBytes);
 
         const int vertCallSize = gl->nverts * sizeof(uint16_t);
         glnvg__upload(GL_ARRAY_BUFFER, gl->vertCallBuf, &gl->current_vert_call_size, vertCallSize, gl->vertCalls, vertCallSize);
-        glEnableVertexAttribArray(2);
-        glVertexAttribIPointer(2, 1, GL_UNSIGNED_SHORT, sizeof(uint16_t), (const GLvoid*)0);
 
         const int vertSize = gl->nverts * sizeof(NVGvertex);
         glnvg__upload(GL_ARRAY_BUFFER, gl->vertBuf, &gl->current_vert_array_size, vertSize, gl->verts, vertSize);
 
+        // Every draw says where in these buffers the attributes start, see `glnvg__drawIndices`
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(NVGvertex), (const GLvoid*)(size_t)0);
-        glVertexAttribPointer(1, 4, GL_SHORT, GL_TRUE, sizeof(NVGvertex), (const GLvoid*)(0 + 2*sizeof(float)));
+        glEnableVertexAttribArray(2);
+        gl->boundBaseVertex = -1;
+        gl->boundWide = -1;
+        glEnable(GLNVG_PRIMITIVE_RESTART);
 
         // Set view and texture just once per frame.
         for (const GLNVGshader* shader : { &gl->singleShader, &gl->shader }) {
@@ -1457,13 +1502,14 @@ void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
             } else if (batch->single >= 0) {
                 glUseProgram(gl->singleShader.prog);
                 glUniform1i(gl->singleShader.loc[GLNVG_LOC_SINGLE_CALL], batch->single);
-                glnvg__drawIndices(batch->indexOffset, batch->indexCount);
+                glnvg__drawIndices(gl, batch, 0, batch->indexCount);
                 glUseProgram(gl->shader.prog);
             } else
-                glnvg__drawIndices(batch->indexOffset, batch->indexCount);
+                glnvg__drawIndices(gl, batch, 0, batch->indexCount);
 
             glnvg__checkError(gl, "draw batch");
         }
+        glDisable(GLNVG_PRIMITIVE_RESTART);
         glDisableVertexAttribArray(0);
         glDisableVertexAttribArray(1);
         glDisableVertexAttribArray(2);
@@ -1477,12 +1523,13 @@ void nvg__renderFlush(void* uptr, NVGscissorBounds scissor)
 
     // Reset calls
     gl->nverts = 0;
-    gl->nindices = 0;
+    gl->nindexBytes = 0;
+    gl->baseVertex = 0;
     gl->nbatches = 0;
     gl->nuniforms = 0;
 }
 
-// Reserves room for one more call
+// Reserves room for one more call, and sees to it that its indices can reach its vertices
 static bool glnvg__alloc(GLNVGcontext* gl, int nverts, int nindices)
 {
     if (gl->nuniforms + 1 > gl->cuniforms) {
@@ -1491,6 +1538,13 @@ static bool glnvg__alloc(GLNVGcontext* gl, int nverts, int nindices)
         if (uniforms == NULL) return false;
         gl->uniforms = uniforms;
         gl->cuniforms = cuniforms;
+    }
+    if (gl->nbatches + 1 > gl->cbatches) {
+        int cbatches = glnvg__maxi(gl->nbatches + 1, 128) + gl->cbatches / 2;
+        GLNVGbatch* batches = (GLNVGbatch*)realloc(gl->batches, sizeof(GLNVGbatch) * cbatches);
+        if (batches == NULL) return false;
+        gl->batches = batches;
+        gl->cbatches = cbatches;
     }
     if (gl->nverts + nverts > gl->cverts) {
         int cverts = glnvg__maxi(gl->nverts + nverts, 4096) + gl->cverts / 2;
@@ -1502,50 +1556,140 @@ static bool glnvg__alloc(GLNVGcontext* gl, int nverts, int nindices)
         gl->vertCalls = vertCalls;
         gl->cverts = cverts;
     }
-    if (gl->nindices + nindices > gl->cindices) {
-        int cindices = glnvg__maxi(gl->nindices + nindices, 8192) + gl->cindices / 2;
-        uint32_t* indices = (uint32_t*)realloc(gl->indices, sizeof(uint32_t) * cindices);
+
+    // 16 bit indices reach this many vertices from the base vertex, as the highest one ends a strip
+    const int reach = 65535;
+    gl->wide = nverts > reach;
+    if (gl->nverts + nverts - gl->baseVertex > reach) gl->baseVertex = gl->nverts;
+    if (gl->wide) gl->nindexBytes = (gl->nindexBytes + 3) & ~3;
+
+    const int indexBytes = nindices * (int)(gl->wide ? sizeof(uint32_t) : sizeof(uint16_t));
+    if (gl->nindexBytes + indexBytes > gl->cindexBytes) {
+        int cindexBytes = glnvg__maxi(gl->nindexBytes + indexBytes, 16384) + gl->cindexBytes / 2;
+        unsigned char* indices = (unsigned char*)realloc(gl->indices, cindexBytes);
         if (indices == NULL) return false;
         gl->indices = indices;
-        gl->cindices = cindices;
+        gl->cindexBytes = cindexBytes;
     }
     return true;
 }
 
-static int glnvg__addVerts(GLNVGcontext* gl, const NVGvertex* verts, int n)
+// How many indices were added since this offset
+static int glnvg__indexCount(const GLNVGcontext* gl, int indexOffset)
+{
+    return (gl->nindexBytes - indexOffset) / (int)(gl->wide ? sizeof(uint32_t) : sizeof(uint16_t));
+}
+
+// Returns the index of the first one
+static uint32_t glnvg__addVerts(GLNVGcontext* gl, const NVGvertex* verts, int n)
 {
     const int first = gl->nverts;
     memcpy(&gl->verts[first], verts, sizeof(NVGvertex) * n);
     std::fill_n(&gl->vertCalls[first], n, (uint16_t)(gl->nuniforms % gl->callsPerBlock));
     gl->nverts += n;
-    return first;
+    return first - gl->baseVertex;
+}
+
+// The index that ends a strip
+template <typename Index>
+static constexpr Index glnvg__stripEnd = std::numeric_limits<Index>::max();
+
+// A fan as a strip: every other triangle of it is empty
+template <typename Index>
+static void glnvg__fanIndices(GLNVGcontext* gl, uint32_t first, int n)
+{
+    Index* const start = (Index*)&gl->indices[gl->nindexBytes];
+    Index* out = start;
+    *out++ = (Index)(first + 1);
+    *out++ = (Index)(first + 2);
+    for (int i = 3; i < n; i++) {
+        *out++ = (Index)first;
+        *out++ = (Index)(first + i);
+    }
+    if (n == 3) *out++ = (Index)first;
+    *out++ = glnvg__stripEnd<Index>;
+    gl->nindexBytes += (int)((out - start) * sizeof(Index));
+}
+
+template <typename Index>
+static void glnvg__stripIndices(GLNVGcontext* gl, uint32_t first, int n)
+{
+    Index* out = (Index*)&gl->indices[gl->nindexBytes];
+    for (int i = 0; i < n; i++)
+        out[i] = (Index)(first + i);
+    out[n] = glnvg__stripEnd<Index>;
+    gl->nindexBytes += (n + 1) * (int)sizeof(Index);
+}
+
+template <typename Index>
+static void glnvg__triangleIndices(GLNVGcontext* gl, const NVGvertex* verts, int n)
+{
+    NVGvertex* const firstVert = &gl->verts[gl->nverts];
+    NVGvertex* vert = firstVert;
+    Index* const start = (Index*)&gl->indices[gl->nindexBytes];
+    Index* out = start;
+    uint32_t next = (uint32_t)(gl->nverts - gl->baseVertex);
+    int i = 0;
+
+    // Text and rectangles are quads: two triangles that start at the same corner and share one more,
+    // which the second triangle has either last or second. A quad takes four vertices instead of six.
+    for (; i + 6 <= n; i += 6) {
+        const NVGvertex* quad = &verts[i];
+        if (memcmp(&quad[3], &quad[0], sizeof(NVGvertex)) != 0) break;
+        const bool sharesSecond = memcmp(&quad[5], &quad[1], sizeof(NVGvertex)) == 0;
+        if (!sharesSecond && memcmp(&quad[4], &quad[2], sizeof(NVGvertex)) != 0) break;
+        vert[0] = quad[0];
+        vert[1] = quad[1];
+        vert[2] = quad[2];
+        vert[3] = quad[sharesSecond ? 4 : 5];
+        out[0] = (Index)(next + (sharesSecond ? 2 : 1));
+        out[1] = (Index)(next + (sharesSecond ? 0 : 2));
+        out[2] = (Index)(next + (sharesSecond ? 1 : 0));
+        out[3] = (Index)(next + 3);
+        out[4] = glnvg__stripEnd<Index>;
+        vert += 4;
+        out += 5;
+        next += 4;
+    }
+
+    // Anything else is a strip of one triangle
+    memcpy(vert, &verts[i], sizeof(NVGvertex) * (n - i));
+    vert += n - i;
+    for (; i + 3 <= n; i += 3) {
+        out[0] = (Index)next;
+        out[1] = (Index)(next + 1);
+        out[2] = (Index)(next + 2);
+        out[3] = glnvg__stripEnd<Index>;
+        out += 4;
+        next += 3;
+    }
+
+    const int added = (int)(vert - firstVert);
+    std::fill_n(&gl->vertCalls[gl->nverts], added, (uint16_t)(gl->nuniforms % gl->callsPerBlock));
+    gl->nverts += added;
+    gl->nindexBytes += (int)((out - start) * sizeof(Index));
 }
 
 static void glnvg__addFan(GLNVGcontext* gl, const NVGvertex* verts, int n)
 {
     if (n < 3) return;
     const uint32_t first = glnvg__addVerts(gl, verts, n);
-    uint32_t* out = &gl->indices[gl->nindices];
-    for (int i = 2; i < n; i++) {
-        *out++ = first;
-        *out++ = first + i - 1;
-        *out++ = first + i;
-    }
-    gl->nindices += (n - 2) * 3;
+    if (gl->wide) glnvg__fanIndices<uint32_t>(gl, first, n);
+    else glnvg__fanIndices<uint16_t>(gl, first, n);
 }
 
 static void glnvg__addStrip(GLNVGcontext* gl, const NVGvertex* verts, int n)
 {
     if (n < 3) return;
     const uint32_t first = glnvg__addVerts(gl, verts, n);
-    uint32_t* out = &gl->indices[gl->nindices];
-    for (int i = 0; i < n - 2; i++) {
-        // Every other triangle is flipped, to keep the same winding
-        *out++ = first + i + (i & 1);
-        *out++ = first + i + 1 - (i & 1);
-        *out++ = first + i + 2;
-    }
-    gl->nindices += (n - 2) * 3;
+    if (gl->wide) glnvg__stripIndices<uint32_t>(gl, first, n);
+    else glnvg__stripIndices<uint16_t>(gl, first, n);
+}
+
+static void glnvg__addTriangles(GLNVGcontext* gl, const NVGvertex* verts, int n)
+{
+    if (gl->wide) glnvg__triangleIndices<uint32_t>(gl, verts, n);
+    else glnvg__triangleIndices<uint16_t>(gl, verts, n);
 }
 
 // Takes the uniforms that belong to the vertices added since the last call, and draws everything from
@@ -1560,25 +1704,18 @@ static GLNVGbatch* glnvg__addCall(GLNVGcontext* gl, const GLNVGfragUniforms* uni
     *dst = *uniforms;
     memcpy(dst->xform, xform ? xform : kGLNVGidentityXform, 6 * sizeof(float));
 
-    if (gl->nbatches > 0 && !stencil && !single) {
+    if (gl->nbatches > 0 && !stencil && !single && !gl->wide) {
         GLNVGbatch* last = &gl->batches[gl->nbatches - 1];
-        if (!last->stencil && last->single < 0 && last->uniformBlock == block && memcmp(&last->blendFunc, &blend, sizeof(blend)) == 0
-            && (last->image == image || last->image == 0 || image == 0)) {
+        if (!last->stencil && last->single < 0 && !last->wide && last->uniformBlock == block && last->baseVertex == gl->baseVertex
+            && memcmp(&last->blendFunc, &blend, sizeof(blend)) == 0 && (last->image == image || last->image == 0 || image == 0)) {
             if (image != 0) last->image = image;
-            last->indexCount = gl->nindices - last->indexOffset;
+            last->indexCount = glnvg__indexCount(gl, last->indexOffset);
             return last;
         }
     }
 
-    if (gl->nbatches + 1 > gl->cbatches) {
-        int cbatches = glnvg__maxi(gl->nbatches + 1, 128) + gl->cbatches / 2; // 1.5x Overallocate
-        GLNVGbatch* batches = (GLNVGbatch*)realloc(gl->batches, sizeof(GLNVGbatch) * cbatches);
-        if (batches == NULL) return NULL;
-        gl->batches = batches;
-        gl->cbatches = cbatches;
-    }
     GLNVGbatch* batch = &gl->batches[gl->nbatches++];
-    *batch = { stencil, single ? call : -1, image, block, indexOffset, gl->nindices - indexOffset, shapeCount, {}, blend };
+    *batch = { stencil, single ? call : -1, image, block, gl->baseVertex, gl->wide, indexOffset, glnvg__indexCount(gl, indexOffset), shapeCount, {}, blend };
     return batch;
 }
 
@@ -1597,7 +1734,6 @@ void nvg__renderFill(void* uptr, NVGpaint* paint, NVGcompositeOperationState com
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
     const int stencil = npaths != 1 || !paths[0].convex;
     const bool single = !stencil && (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]) > kGLNVGsingleFillArea;
-    const int indexOffset = gl->nindices;
     int i, nverts = 4;
     GLNVGfragUniforms frag;
 
@@ -1605,9 +1741,10 @@ void nvg__renderFill(void* uptr, NVGpaint* paint, NVGcompositeOperationState com
         nverts += paths[i].nfill + paths[i].nstroke;
     if (!glnvg__alloc(gl, nverts, nverts * 3)) return;
 
+    const int indexOffset = gl->nindexBytes;
     for (i = 0; i < npaths; i++)
         glnvg__addFan(gl, paths[i].fill, paths[i].nfill);
-    const int shapeCount = gl->nindices - indexOffset;
+    const int shapeCount = glnvg__indexCount(gl, indexOffset);
     for (i = 0; i < npaths; i++)
         glnvg__addStrip(gl, paths[i].stroke, paths[i].nstroke);
 
@@ -1622,7 +1759,7 @@ void nvg__renderFill(void* uptr, NVGpaint* paint, NVGcompositeOperationState com
 
     glnvg__convertPaint(gl, &frag, paint, scissor, fringe, fringe, -1.0f, 0.0f, 0);
     GLNVGbatch* batch = glnvg__addCall(gl, &frag, xform, paint->image, compositeOperation, indexOffset, stencil, shapeCount, single);
-    if (batch != NULL && stencil && xform == NULL) {
+    if (stencil && xform == NULL) {
         batch->bounds[0] = bounds[0] - fringe;
         batch->bounds[1] = bounds[1] - fringe;
         batch->bounds[2] = bounds[2] + fringe;
@@ -1634,7 +1771,6 @@ void nvg__renderStroke(void* uptr, NVGpaint* paint, NVGcompositeOperationState c
                        float strokeWidth, int lineStyle, float lineLength, const float* xform, const NVGpath* paths, int npaths)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
-    const int indexOffset = gl->nindices;
     int i, nverts = 0;
     bool lineReversed = false;
     GLNVGfragUniforms frag;
@@ -1643,6 +1779,7 @@ void nvg__renderStroke(void* uptr, NVGpaint* paint, NVGcompositeOperationState c
         nverts += paths[i].nstroke;
     if (!glnvg__alloc(gl, nverts, nverts * 3)) return;
 
+    const int indexOffset = gl->nindexBytes;
     for (i = 0; i < npaths; i++) {
         if (paths[i].nstroke) lineReversed = paths[i].reversed;
         glnvg__addStrip(gl, paths[i].stroke, paths[i].nstroke);
@@ -1656,23 +1793,19 @@ void nvg__renderTriangles(void* uptr, NVGpaint* paint, NVGcompositeOperationStat
                           const NVGvertex* verts, int nverts, float fringe, int text)
 {
     GLNVGcontext* gl = (GLNVGcontext*)uptr;
-    const int indexOffset = gl->nindices;
     GLNVGfragUniforms frag;
 
-    if (!glnvg__alloc(gl, nverts, nverts)) return;
+    if (!glnvg__alloc(gl, nverts, nverts * 2)) return; // a lone triangle takes four indices
 
-    const uint32_t first = glnvg__addVerts(gl, verts, nverts);
-    uint32_t* out = &gl->indices[gl->nindices];
-    for (int i = 0; i < nverts; i++)
-        out[i] = first + i;
-    gl->nindices += nverts;
+    const int indexOffset = gl->nindexBytes;
+    glnvg__addTriangles(gl, verts, nverts);
 
     glnvg__convertPaint(gl, &frag, paint, scissor, 1.0f, fringe, -1.0f, 0.0f, 0);
     if (text) frag.type = PAINT_TYPE_TEXT;
 
-    // The diagonal of a quad
-    const float width = nverts == 6 ? verts[1].x - verts[0].x : 0.0f, height = nverts == 6 ? verts[1].y - verts[0].y : 0.0f;
-    glnvg__addCall(gl, &frag, NULL, paint->image, compositeOperation, indexOffset, 0, 0, fabsf(width * height) > kGLNVGsingleFillArea);
+    // The first triangle of a quad is half of it, also when it is rotated
+    const float area = nverts == 6 ? fabsf((verts[1].x - verts[0].x) * (verts[2].y - verts[0].y) - (verts[2].x - verts[0].x) * (verts[1].y - verts[0].y)) : 0.0f;
+    glnvg__addCall(gl, &frag, NULL, paint->image, compositeOperation, indexOffset, 0, 0, area > kGLNVGsingleFillArea);
 }
 
 void nvg__renderDelete(void* uptr)
